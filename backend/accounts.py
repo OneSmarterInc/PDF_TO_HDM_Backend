@@ -1,11 +1,11 @@
 import re
+import secrets
 import uuid
 from datetime import date
 from django.http import JsonResponse
 from django.db import transaction
 from .db import one, query, decoded
-from .security import ApiError, read_json, safe_user, password_hash, password_policy, audit
-import os
+from .security import ApiError, read_json, safe_user, password_hash, audit
 
 def pagination(request):
     try:
@@ -28,12 +28,9 @@ def account_input(body):
     if body.get('role') not in ('user','admin') or type(body.get('active')) is not bool:
         raise ApiError(400,'Choose a valid role and account status.')
     return {**clean,'role':body['role'],'active':body['active']}
-def temporary_hash():
-    value=os.getenv('TEMPORARY_PASSWORD')
-    if not value:
-        raise ApiError(503,'Temporary password is not configured. Contact the server operator.')
-    password_policy(value)
-    return password_hash(value)
+def temporary_credential():
+    password = secrets.token_urlsafe(24)
+    return password, password_hash(password)
 def accounts(request,actor,route):
     if route=='stats' and request.method=='GET':
         counts=one("SELECT count(*)::int AS total,count(*) FILTER(WHERE active)::int AS active,count(*) FILTER(WHERE NOT active)::int AS inactive,count(*) FILTER(WHERE created_at>now()-interval '7 days')::int AS recent FROM users")
@@ -56,11 +53,13 @@ def accounts(request,actor,route):
         rows=query('SELECT id,username,full_name,email,role,active,must_change_password,created_at,updated_at FROM users '+where+' ORDER BY created_at DESC,id LIMIT %s OFFSET %s',params+[size,offset])
         return JsonResponse({'rows':rows,'total':total,'page':page,'size':size})
     if route=='users' and request.method=='POST':
-        body=account_input(read_json(request)); hashed=temporary_hash(); user_id=uuid.uuid4()
+        body = account_input(read_json(request))
+        password, hashed = temporary_credential()
+        user_id = uuid.uuid4()
         with transaction.atomic():
             user=one('INSERT INTO users(id,username,full_name,email,role,active,password_hash) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING *',[user_id,*body.values(),hashed])
             audit(request,actor,'user_created','users',user_id,{'role':body['role'],'active':body['active']})
-        return JsonResponse({'user':safe_user(user)},status=201)
+        return JsonResponse({'user': safe_user(user), 'temporaryPassword': password}, status=201)
     match=re.fullmatch(r'users/([a-f0-9-]{36})(/reset-password)?',route)
     if match:
         try:
@@ -92,13 +91,13 @@ def accounts(request,actor,route):
             return JsonResponse({'user':safe_user(user)})
         if request.method=='POST' and match[2]:
             if actor['id']==user_id: raise ApiError(409,'Use your own Change password screen.')
-            hashed=temporary_hash()
+            password, hashed = temporary_credential()
             with transaction.atomic():
                 user=one('UPDATE users SET password_hash=%s,must_change_password=true,password_changed_at=now(),updated_at=now() WHERE id=%s RETURNING id',[hashed,user_id])
                 if not user: raise ApiError(404,'User not found.')
                 query('DELETE FROM sessions WHERE user_id=%s',[user_id])
                 audit(request,actor,'password_reset','users',user_id)
-            return JsonResponse({'ok':True})
+            return JsonResponse({'ok': True, 'temporaryPassword': password})
     raise ApiError(404,'Administrative endpoint not found.')
 def activity(request):
     page,size,offset=pagination(request)

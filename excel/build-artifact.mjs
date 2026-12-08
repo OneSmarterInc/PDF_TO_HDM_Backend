@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {Workbook,SpreadsheetFile} from '@oai/artifact-tool';
-import {buildReadableExportData} from '../excel-data.mjs';
+import {buildReadableExportData} from './data.mjs';
 const [input,output,previewDir]=process.argv.slice(2);
 const doc=JSON.parse(await fs.readFile(input,'utf8'));
 const wb=Workbook.create(),tables=buildReadableExportData(doc);

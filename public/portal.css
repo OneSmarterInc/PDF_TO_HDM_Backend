@@ -112,3 +112,15 @@ body .auth-card button.password-toggle:hover{background:#e5f2ef;border-color:#cb
 
 /* Keep the full portal name readable beside the drawer button on small screens. */
 .brand-name{font-size:clamp(15px,2.2vw,22px);letter-spacing:-.4px;white-space:nowrap}.brand .logo{flex-shrink:0}.has-drawer .brand{min-width:0;gap:10px}@media(max-width:380px){.topbar.has-drawer{gap:10px}.has-drawer .brand{gap:7px}.brand-name{font-size:16px}}
+
+.edit-field .field-control.with-confirm .field-display{padding-right:84px}
+body .field-control button.field-confirm-button{right:41px}
+.field-confirm-warning{color:#8d610e}
+
+/* Duplicate upload: keep action order and labels readable at every width. */
+.duplicate-dialog{padding:clamp(20px,5vw,28px);box-shadow:none;max-height:calc(100dvh - 32px);overflow:auto}
+.duplicate-dialog h2{margin:0 0 12px;line-height:1.25;text-wrap:balance}
+.duplicate-dialog .duplicate-filename{margin-bottom:8px;color:var(--ink);font-weight:650;max-height:5em;overflow:auto}
+.duplicate-actions{display:grid;gap:8px;margin-top:20px}
+.duplicate-actions button{min-height:44px;margin:0}
+.duplicate-actions .duplicate-cancel{justify-self:center;background:transparent;border-color:transparent;padding-inline:16px}

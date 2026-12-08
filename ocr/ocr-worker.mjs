@@ -2,10 +2,10 @@ import {createDocumentStore,publicDocument} from './document-store.mjs';
 
 
 import 'dotenv/config';
-import {createPool,databaseError} from './db/index.mjs';
-import {audit,passwordPolicy} from './security.mjs';
+import {createPool,databaseError} from '../db/index.mjs';
+import {audit,passwordPolicy} from '../security.mjs';
 import http from 'node:http';
-import {serverConfig} from './deployment-config.mjs';
+import {serverConfig} from '../deployment-config.mjs';
 
 import path from 'node:path';
 
@@ -27,9 +27,9 @@ import {createWorker} from 'tesseract.js';
 import {organize} from './extract.mjs';
 
 
-import {extractAccurate,applyVerification,applyCheckboxes,normalizeReading} from './accuracy.mjs';
+import {extractAccurate,applyVerification,applyCheckboxes,normalizeReading,needsHospitalCropRetry} from './accuracy.mjs';
 
-import {savedReviewMatches} from './review-cache.mjs';
+import {findSavedReview,savedReviewMatches} from './review-cache.mjs';
 
 import {abortable} from './cancellation.mjs';
 
@@ -39,7 +39,8 @@ import {verifyDocument} from './auto-verify.mjs';
 
 
 
-const root = path.dirname(fileURLToPath(import.meta.url));
+const ocrDir = path.dirname(fileURLToPath(import.meta.url));
+const root = path.dirname(ocrDir);
 
 const run = promisify(execFile);
 
@@ -54,6 +55,7 @@ const python = process.env.PYTHON_PATH || (existsSync(localPython) ? localPython
 
 const pool=createPool();
 await pool.query("SELECT name FROM roles WHERE name='admin'");
+await pool.query('SELECT 1 FROM saved_review_owners LIMIT 0');
 
 const jobs = new Map();
 
@@ -123,13 +125,13 @@ async function processQueue() {
 
       job.status = 'processing'; job.message = 'Rendering PDF pages…';
 
-      await runJob(python, [path.join(root,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:120000,windowsHide:true,maxBuffer:1024*1024});
+      await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:120000,windowsHide:true,maxBuffer:1024*1024});
 
       const pages = JSON.parse(await fs.readFile(path.join(job.dir,'pages.json'),'utf8'));
 
       timed('renderMs');
 
-      const saved=(await pool.query('SELECT data FROM saved_reviews WHERE sha256=$1',[job.sha256])).rows[0]?.data;
+      const saved = job.forceFreshOcr ? null : await findSavedReview(pool, job.sha256, job.ownerId);
 
       if(savedReviewMatches(saved,job.sha256,pages)){
 
@@ -145,7 +147,7 @@ async function processQueue() {
 
       job.message='Reading pages with both OCR engines…';
 
-      const neuralTask=runJob(python,[path.join(root,'read_pages.py'),job.dir],{timeout:Math.max(180000,pages.length*90000),windowsHide:true,maxBuffer:1024*1024});
+      const neuralTask=runJob(python,[path.join(ocrDir,'read_pages.py'),job.dir],{timeout:Math.max(180000,pages.length*90000),windowsHide:true,maxBuffer:1024*1024});
 
       const tesseractTask=(async()=>{
 
@@ -219,12 +221,16 @@ async function processQueue() {
 
           signal.throwIfAborted();
 
-          await abortable(worker.setParameters({tessedit_pageseg_mode:reading.single?'7':'6',preserve_interword_spaces:'1'}),signal);
+          const page = job.pages.find(p=>p.number===reading.page);
+          const field = page?.fields[reading.index];
+          const hospitalState = field?.label === 'State' && needsHospitalCropRetry(page,field);
+          await abortable(worker.setParameters({tessedit_pageseg_mode:reading.single&&!hospitalState?'7':'6',preserve_interword_spaces:'1'}),signal);
 
           const {data}=await abortable(worker.recognize(path.join(job.dir,reading.cropFile)),signal);
 
           reading.independent={text:data.text,confidence:data.confidence};
-          if(reading.single&&data.confidence<90){
+          const needsMoreEvidence = data.confidence<90 || (hospitalState && !normalizeReading(field.label,data.text));
+          if(reading.single&&needsMoreEvidence){
             await abortable(worker.setParameters({tessedit_pageseg_mode:'8'}),signal);
             const retry=await abortable(worker.recognize(path.join(job.dir,reading.cropFile)),signal);
             reading.independentAttempts=[reading.independent,{text:retry.data.text,confidence:retry.data.confidence}];
@@ -245,7 +251,7 @@ async function processQueue() {
 
         });
 
-        const verification=runJob(python,[path.join(root,'verify_regions.py'),job.dir,input,output],{timeout:Math.max(120000,pending.length*5000),windowsHide:true,maxBuffer:32*1024*1024});
+        const verification=runJob(python,[path.join(ocrDir,'verify_regions.py'),job.dir,input,output],{timeout:Math.max(120000,pending.length*5000),windowsHide:true,maxBuffer:32*1024*1024});
 
         let buffer='',streamError;verification.child.stdout.setEncoding('utf8');
 
@@ -281,7 +287,7 @@ async function processQueue() {
 
         await fs.writeFile(input,JSON.stringify(checkRequests));
 
-        await runJob(python,[path.join(root,'read_checkboxes.py'),job.dir,input,output],{timeout:60000,windowsHide:true});
+        await runJob(python,[path.join(ocrDir,'read_checkboxes.py'),job.dir,input,output],{timeout:60000,windowsHide:true});
 
         applyCheckboxes(job.pages,JSON.parse(await fs.readFile(output,'utf8')));
 
@@ -339,9 +345,14 @@ async function enqueue(id,ownerId){
  if(jobs.has(id)||loadingJobs.has(id)||cancelledJobs.has(id))return;
  loadingJobs.add(id);
  try{
- const job=await store.load(id,ownerId);if(!job||cancelledJobs.has(id)||!['queued','processing'].includes(job.status))return;
+ const job = await store.load(id, ownerId);
+ if (!job) return;
+ if (cancelledJobs.has(id) || !['queued', 'processing'].includes(job.status)) {
+  await fs.rm(job.dir, {recursive:true, force:true}).catch(() => {});
+  return;
+ }
  job.pages=[];job.status='queued';job.message='Waiting to process…';jobs.set(id,job);controllers.set(id,new AbortController());queue.push(job);void processQueue();
- }finally{loadingJobs.delete(id);}
+ }finally{loadingJobs.delete(id);cancelledJobs.delete(id);}
 }
 const server=http.createServer(async(req,res)=>{
  if(!authorized(req))return json(res,403,{error:'Private worker access only.'});
@@ -354,7 +365,7 @@ const server=http.createServer(async(req,res)=>{
  if(match){const job=jobs.get(match[1]);
   if(req.method==='GET'){if(!job||['complete','error'].includes(job.status)&&!job.persisting)return json(res,200,{active:false});return json(res,200,{active:true,document:{...publicDocument(job),...(job.persisting?{status:'processing',message:'Saving verified results…'}:{})}});}
   if(req.method==='DELETE'){
-   cancelledJobs.add(match[1]);
+   if (loadingJobs.has(match[1])) cancelledJobs.add(match[1]);
    if(job){job.cancelled=true;job.status='cancelled';controllers.get(job.id)?.abort(new Error('Processing cancelled'));const pos=queue.indexOf(job);if(pos>=0)queue.splice(pos,1);if(current===job&&worker){const old=worker;worker=undefined;void old.terminate().catch(()=>{});}jobs.delete(job.id);if(current!==job){controllers.delete(job.id);await fs.rm(job.dir,{recursive:true,force:true});}}
    return json(res,200,{ok:true});
   }
@@ -371,10 +382,10 @@ const server=http.createServer(async(req,res)=>{
 });
 server.requestTimeout=120000;server.headersTimeout=15000;
 // Database-backed discovery also covers uploads accepted while the worker was restarting.
-async function recover(){if(stopping)return;for(const row of (await pool.query("SELECT id,owner_id FROM documents WHERE status IN ('queued','processing') AND expires_at>now() ORDER BY created_at")).rows)await enqueue(row.id,row.owner_id);}
+async function recover(){if(stopping)return;for(const row of (await pool.query("SELECT id,owner_id FROM documents WHERE status IN ('queued','processing') ORDER BY created_at")).rows)await enqueue(row.id,row.owner_id);}
 await recover();
 const discoveryTimer=setInterval(()=>recover().catch(()=>console.error('Worker discovery failed; retrying.')),2000).unref();
-const cleanupTimer=setInterval(async()=>{try{for(const [id,job] of jobs)if(['complete','error'].includes(job.status)&&!job.persisting){jobs.delete(id);await fs.rm(job.dir,{recursive:true,force:true}).catch(()=>{});}for(const row of await store.expired()){const job=jobs.get(row.id);if(job&&['processing','queued'].includes(job.status))continue;await store.expire(row);await fs.rm(path.join(runtime,row.id),{recursive:true,force:true}).catch(()=>{});}await pool.query("DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'");await pool.query("DELETE FROM login_limits WHERE window_started<now()-interval '1 day'");}catch{console.error('Scheduled cleanup failed; will retry.');}},60000).unref();
+const cleanupTimer=setInterval(async()=>{try{for(const [id,job] of jobs)if(['complete','error'].includes(job.status)&&!job.persisting){jobs.delete(id);await fs.rm(job.dir,{recursive:true,force:true}).catch(()=>{});}await pool.query("DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'");await pool.query("DELETE FROM login_limits WHERE window_started<now()-interval '1 day'");}catch{console.error('Scheduled cleanup failed; will retry.');}},60000).unref();
 server.listen(workerPort,'127.0.0.1',()=>console.log('Private OCR worker ready'));
 async function stop(){if(stopping)return;stopping=true;clearInterval(discoveryTimer);clearInterval(cleanupTimer);setTimeout(()=>process.exit(1),90000).unref();const drained=new Promise(resolve=>server.close(resolve));for(const c of controllers.values())c.abort(new Error('Server shutting down'));if(worker)await worker.terminate().catch(()=>{});while(active)await new Promise(resolve=>setTimeout(resolve,100));await drained;await fs.rm(runtime,{recursive:true,force:true});processLease.release();await pool.end();process.exit(0);}
 process.on('SIGINT',stop);process.on('SIGTERM',stop);

@@ -1,6 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeReading,chooseReading,validNpi,applyVerification,extractAccurate} from '../accuracy.mjs';
+import {normalizeReading,chooseReading,validNpi,applyVerification,extractAccurate} from '../ocr/accuracy.mjs';
+test('hospital state and payer cells recover only from matching close-ups',()=>{
+ const read=(label, neural, independent, extra={})=>{
+  const field={label,value:'',alternatives:['','']};
+  const page={number:1,type:'Hospital claim',fields:[field],serviceLines:[],warnings:[]};
+  applyVerification([page],[{page:1,index:0,variants:[neural],independent,...extra}]);
+  return field;
+ };
+ assert.equal(normalizeReading('Assignment of benefits','Y |\n'),'Y');
+ assert.equal(normalizeReading('Release of information','Y1'),'');
+ assert.equal(read('State',{text:'CO',confidence:96},{text:'Co',confidence:94}).value,'CO');
+ const indicator=read('Assignment of benefits',{text:'Y',confidence:76},{text:'Y |',confidence:90});
+ assert.equal(indicator.value,'Y');
+ assert.equal(indicator.ocrCorroborated,true);
+ assert.equal(read('Assignment of benefits',{text:'Y',confidence:76},{text:'Y |',confidence:90},
+  {independentAttempts:[{text:'N',confidence:80}]}).value,'');
+ assert.equal(read('Release of information',{text:'Y',confidence:73},{text:'Y |',confidence:21}).value,'');
+});
 test('structured-value corroboration requires strong page and crop evidence and rejects competing readings',()=>{
  for(const [label,pageScore,zoomScore,independentText,independentScore,other,want] of [
  ['Charge',99,99,'125.50!',80,'',true],['Charge',97,99,'125.50',80,'',false],['Charge',99,89,'125.50',80,'',false],['Charge',99,99,'125.50',60,'',false],['Charge',99,99,'125.51',80,'',false],['Charge',99,99,'125.50',80,'125.51',false],['Patient name',99,99,'125.50',80,'',false]

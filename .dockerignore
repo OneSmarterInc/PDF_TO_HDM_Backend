@@ -5,9 +5,7 @@
 !package.json
 !package-lock.json
 !requirements.txt
-!requirements.lock.txt
 !.env.example
-!.env.migration.example
 !*.mjs
 !*.py
 !public/
@@ -20,7 +18,9 @@ frontend/dist/
 !db/
 !db/**
 !excel/
-!excel/**
+!excel/*.mjs
+!ocr/
+!ocr/**
 !docs/
 !docs/**
 !scripts/

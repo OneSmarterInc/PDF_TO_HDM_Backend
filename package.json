@@ -20,7 +20,7 @@
     "demo:check": "node scripts/demo-check.mjs",
     "build:frontend": "vite build --config frontend/vite.config.mjs",
     "test:backend": "python manage.py test backend.tests",
-    "start:worker": "node ocr-worker.mjs"
+    "start:worker": "node ocr/ocr-worker.mjs"
   },
   "dependencies": {
     "argon2": "^0.45.1",
@@ -49,9 +49,10 @@
     "exceljs": {
       "uuid": "11.1.1",
       "archiver": "7.0.1",
-      "unzipper": "0.12.3"
+      "unzipper": "0.12.4"
     },
-    "minimatch": "11.0.2",
-    "glob": "14.0.3"
+    "cross-spawn": "7.1.1",
+    "minimatch": "11.0.11",
+    "glob": "14.0.8"
   }
 }

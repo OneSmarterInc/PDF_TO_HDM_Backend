@@ -42,7 +42,7 @@ for(const name of process.argv.slice(2).length?process.argv.slice(2):['legacy-A-
  const x=await fetch(base+'/api/documents/'+id+'/export.xlsx');assert.equal(x.status,200);
  const bytes=Buffer.from(await x.arrayBuffer());await fs.writeFile(output+'/'+name+'.xlsx',bytes);
  const book=new ExcelJS.Workbook();await book.xlsx.load(bytes);
- const sheet=book.getWorksheet('Page 1');assert.ok(sheet,'Export must contain extracted page');
+ const sheet=book.getWorksheet('Results');assert.ok(sheet,'Export must contain extracted page');
  if(name!=='legacy-blank'){
   // OCR accuracy is checked above against fixture inputs; export must retain the
   // exact extracted value, including spacing, without silently normalizing it.

@@ -4,16 +4,29 @@ from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
 from django.conf import settings
 from django.db import DatabaseError
 from django.core.exceptions import RequestDataTooBig
-from .security import ApiError, auth, require_user, identify
+from .security import ApiError, auth, require_user, identify, safe_user
 from .accounts import accounts
 from .documents import documents
 from .db import one
+from . import worker
 
 def dispatch(request,path=''):
     try:
         if path=='healthz':
-            one('SELECT 1'); return JsonResponse({'status':'ok','backend':'django'})
+            if request.method not in ('GET', 'HEAD'):
+                response = JsonResponse({'error': 'Method not allowed.'}, status=405)
+                response['Allow'] = 'GET, HEAD'
+                return response
+            one('SELECT 1')
+            if worker.call('/healthz', timeout=2).get('status') != 'ok':
+                raise ApiError(503, 'Document worker is not ready.')
+            return JsonResponse({'status': 'ok', 'backend': 'django'})
         if path.startswith('api/auth/'):
+            if settings.LOCAL_READER:
+                if path == 'api/auth/me' and request.method == 'GET':
+                    user = require_user(request)
+                    return JsonResponse({'user': safe_user(user), 'csrf': user['csrf'], 'localReader': True})
+                raise ApiError(404, 'Not found')
             return auth(request,path.removeprefix('api/auth/'))
         if path.startswith('api/'):
             actor=require_user(request,admin=path.startswith('api/admin/'))
@@ -24,7 +37,11 @@ def dispatch(request,path=''):
             raise ApiError(404,'Not found')
         if request.method not in ('GET','HEAD'): raise ApiError(405,'Method not allowed')
         if path in ('','portal','documents','change-password','admin','admin/users','admin/audit','login'):
-            if path!='login':
+            if settings.LOCAL_READER:
+                require_user(request)
+                if path not in ('portal', 'documents'):
+                    return HttpResponseRedirect('/portal')
+            elif path!='login':
                 user=identify(request)
                 if not user: return HttpResponseRedirect('/login')
                 if user['must_change_password'] and path!='change-password': return HttpResponseRedirect('/change-password')

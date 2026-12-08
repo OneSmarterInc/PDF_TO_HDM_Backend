@@ -11,10 +11,10 @@ FROM cgr.dev/chainguard/wolfi-base@sha256:88a20e2d017bd20cdc0cb3910de603e7bea951
 RUN apk add --no-cache python-3.12 py3.12-pip nodejs-24-minimal mesa-gl glib libstdc++ tini ca-certificates openssl \
     && python3.12 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-COPY requirements.lock.txt /tmp/requirements.lock.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.lock.txt && pip check \
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && pip check \
     && pip uninstall -y pip && apk del py3.12-pip \
-    && rm /tmp/requirements.lock.txt
+    && rm /tmp/requirements.txt
 RUN mkdir -p /app/certs && python -c "import urllib.request; urllib.request.urlretrieve('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', '/app/certs/rds-global-bundle.pem')" \
     && addgroup -g 10001 portal && adduser -D -u 10001 -G portal portal
 WORKDIR /app

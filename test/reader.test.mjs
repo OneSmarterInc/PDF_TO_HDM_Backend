@@ -1,6 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {classify,organize} from '../extract.mjs';
+import {classify,organize} from '../ocr/extract.mjs';
+import {verifyDocument} from '../ocr/auto-verify.mjs';
+
+test('recognizes a CMS claim instruction reverse without inventing claim fields',()=>{
+ const text='REFERS TO GOVERNMENT PROGRAMS ONLY\n(PRIVACY ACT STATEMENT)\nMEDICAID PAYMENTS (PROVIDER CERTIFICATION)';
+ const page=organize({text:'Partial OCR text'},{number:2,width:100,height:200,embeddedText:text});
+ assert.equal(page.type,'Claim instructions');
+ assert.equal(page.embeddedText,text);
+ assert.equal(page.text,text);
+ assert.equal(verifyDocument({pages:[page]}).issues.length,0);
+ const front=organize({text:"HEALTH INSURANCE CLAIM FORM\nPATIENT’S NAME (Last Name)\n"+text},{number:1,width:100,height:200});
+ assert.equal(front.type,'Professional claim');
+});
 
 test('separates professional, hospital and payment documents despite partial OCR headings',()=>{
   assert.equal(classify('HEALTH INSURANCE CLAIM FORM\nCALDWELL'),'Professional claim');

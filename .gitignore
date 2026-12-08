@@ -23,8 +23,6 @@ frontend/dist/
 
 .runtime/
 
-!.env.migration.example
-
 __pycache__/
 *.py[cod]
 *.dump

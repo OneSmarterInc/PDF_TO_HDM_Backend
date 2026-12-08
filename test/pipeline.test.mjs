@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {serialConsumer} from '../pipeline.mjs';
+import {serialConsumer} from '../ocr/pipeline.mjs';
 test('streaming verification keeps crop order and drains every crop',async()=>{
  const result=[];const c=serialConsumer(async n=>{await new Promise(r=>setTimeout(r,5));result.push(n);});
  for(let n=0;n<5;n++)c.push(n);await c.drain();assert.deepEqual(result,[0,1,2,3,4]);

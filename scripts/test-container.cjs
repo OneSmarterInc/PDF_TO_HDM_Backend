@@ -21,7 +21,7 @@ async function ready(){for(let i=0;i<90;i++){try{if((await fetch(base+'/healthz'
 let cookie,csrf;
 async function call(route,method='GET',body){return fetch(base+route,{method,headers:{Origin:origin,...(cookie?{Cookie:cookie,'X-CSRF-Token':csrf}:{}),...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});}
 async function login(password){const r=await call('/api/auth/login','POST',{username:'container_admin',password});assert.equal(r.status,200);cookie=r.headers.get('set-cookie').split(';')[0];csrf=(await r.json()).csrf;assert.match(r.headers.get('set-cookie'),/Secure/);assert.match(cookie,/^__Host-/);}
-async function upload(){const r=await fetch(base+'/api/documents',{method:'POST',headers:{Origin:origin,Cookie:cookie,'X-CSRF-Token':csrf,'X-File-Name':'synthetic.pdf'},body:fs.readFileSync('test/fixtures/legacy-A-digital.pdf')});assert.equal(r.status,202);return (await r.json()).id;}
+async function upload(){const r=await fetch(base+'/api/documents',{method:'POST',headers:{Origin:origin,Cookie:cookie,'X-CSRF-Token':csrf,'X-Process-New-Copy':'1','X-File-Name':'synthetic.pdf'},body:fs.readFileSync('test/fixtures/legacy-A-digital.pdf')});assert.equal(r.status,202);return (await r.json()).id;}
 async function complete(id){for(let i=0;i<600;i++){const r=await call('/api/documents/'+id),d=await r.json();assert.equal(r.status,200);assert.notEqual(d.status,'error',d.message);if(d.status==='complete')return d;await pause(1000);}throw Error('OCR timeout');}
 (async()=>{
  const report={image,network,checks:[]};

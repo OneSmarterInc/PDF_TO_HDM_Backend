@@ -1,7 +1,7 @@
 import sys, pathlib, unittest
 import numpy as np, cv2
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from read_checkboxes import classify_inner,read_options
+from ocr.read_checkboxes import classify_inner,read_options
 class CheckboxTests(unittest.TestCase):
  def test_blank_and_cross(self):
   blank=np.full((40,40),255,np.uint8)

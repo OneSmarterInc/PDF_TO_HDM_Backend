@@ -1,18 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildReadableExportData} from '../excel-data.mjs';
-import {applyCheckboxes} from '../accuracy.mjs';
-import {savedReviewMatches} from '../review-cache.mjs';
+import {buildReadableExportData} from '../excel/data.mjs';
+import {applyCheckboxes} from '../ocr/accuracy.mjs';
+import {savedReviewMatches} from '../ocr/review-cache.mjs';
 test('deliberately cleared reviewed fields stay blank in Excel',()=>{
  const tables=buildReadableExportData({pages:[{number:1,fields:[{group:'Insurance',label:'Other insured',value:'',reviewed:true},{group:'Patient',label:'Name',value:'',reviewed:false}]}]});
- assert.equal(tables[0].rows[0][2],'');assert.equal(tables[0].rows[0][3],'Reviewed');assert.equal(tables[0].rows[1][2],'Needs review');
+ assert.deepEqual(tables[0].rows,[['Other insured',''],['Name','Needs review']]);
 });
 test('checkbox value No is distinct from an unselected option',()=>{
  const pages=[{number:1,fields:[]}],bbox={x0:0,y0:0,x1:20,y1:20};
  applyCheckboxes(pages,[{page:1,label:'Outside laboratory',options:[{label:'Yes',state:'unselected',bbox},{label:'No',state:'selected',bbox}]}]);
  assert.equal(pages[0].fields[0].value,'No');
  const tables=buildReadableExportData({pages});
- assert.deepEqual(tables.find(t=>t.name==='Checkboxes').rows.map(r=>r.slice(2)),[['Yes','No'],['No','Yes']]);
+ assert.deepEqual(tables[0].rows,[['Outside laboratory','No']]);
 });
 test('missing boxes and conflicting selections stay uncertain',()=>{
  for(const states of [['uncertain','unselected'],['selected','selected']]){
@@ -24,8 +24,8 @@ test('missing boxes and conflicting selections stay uncertain',()=>{
 test('page sheets keep fields readable and preserve IDs and typed money',()=>{
  const doc={pages:[{number:1,fields:[{group:'Identifiers',label:'Patient account',value:'00123',reviewed:true},{group:'Financial',label:'Check amount',value:'0.00',reviewed:true}]}]};
  const t=buildReadableExportData(doc)[0];
- assert.deepEqual(t.headers,['Section','Field','Value','Status']);
- assert.equal(t.rows[0][2],'00123');assert.equal(t.rows[1][2],0);
+ assert.deepEqual(t.headers,['Fields','Value']);
+ assert.equal(t.rows[0][1],'00123');assert.equal(t.rows[1][1],0);
  assert.equal(t.rows.length,2);assert.deepEqual(t.currencyRows,[1]);
 });
 test('saved manual review only applies to the identical PDF and matching page geometry',()=>{

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const base='http://127.0.0.1:4318',qa=JSON.parse(await fs.readFile('tmp/qa-account.json','utf8'));
 const headers={Cookie:qa.adminCookie,Origin:base,'X-CSRF-Token':qa.csrf};
-const upload=body=>fetch(base+'/api/documents',{method:'POST',headers:{...headers,'Content-Type':'application/pdf','X-File-Name':'synthetic-edge.pdf'},body});
+const upload=body=>fetch(base+'/api/documents',{method:'POST',headers:{...headers,'X-Process-New-Copy':'1','Content-Type':'application/pdf','X-File-Name':'synthetic-edge.pdf'},body});
 for(const bytes of [Buffer.alloc(0),Buffer.from('plain text')])assert.equal((await upload(bytes)).status,400);
 const oversized=Buffer.alloc(30*1024*1024+1);oversized.write('%PDF-1.7');assert.equal((await upload(oversized)).status,413);
 for(const name of ['encrypted','too-many-pages','empty','corrupt']){

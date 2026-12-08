@@ -104,31 +104,38 @@ export function buildExportData(doc) {
   return simple.length?simple:[{name:'Claims',headers:['Page','Status'],rows:pages.map(p=>[p.number,'No structured claim data detected']),note:''}];
 }
 
-export function buildReadableExportData(doc){
-  if(doc.includeRaw)return buildExportData(doc);
-  const tables=[];
-  const currency=label=>/total charge|amount paid|prior payment|amount due|balance due|billed amount|allowed amount|deductible|coinsurance|adjustments total|provider paid|^Charge$|amount$|non-covered charges|^Interest$|Late filing charge|Patient responsibility|Net payment/i.test(label);
-  for(const page of doc.pages||[]){
-    const rows=[],currencyRows=[];
-    for(const field of page.fields||[]){
-      if(/^Service \d+$/.test(field.group))continue;
-      let val=field.value||((field.reviewed||field.blankConfirmed)?'':'Needs review');
-      if(field.value&&currency(field.label)){const number=money(field.value);if(number!==null){val=number;currencyRows.push(rows.length);}}
-      rows.push([field.group,field.label,val,field.verification?.status==='attention'?'Needs attention':field.reviewed?'Reviewed':field.blankConfirmed?'Blank (optional)':field.value?'Read':'Needs review']);
+export function buildReadableExportData(doc) {
+  const pages = doc.pages || [];
+  const rows = [];
+  const currencyRows = [];
+  const currency = /total charge|amount paid|prior payment|amount due|balance due|billed amount|allowed amount|deductible|coinsurance|adjustments total|provider paid|^Charge$|amount$|non-covered charges|^Interest$|Late filing charge|Patient responsibility|Net payment/i;
+  for (const page of pages) {
+    if (pages.length > 1) rows.push(['Page ' + page.number, '']);
+    for (const field of page.fields || []) {
+      const context = /^(?:Service|Adjustment|Payer|Remittance service) \d+$/.test(field.group)
+        ? field.group + ' — ' : '';
+      let value = field.value || ((field.reviewed || field.blankConfirmed) ? '' : 'Needs review');
+      if (field.kind !== 'checkbox' && field.value && currency.test(field.label)) {
+        const amount = money(field.value);
+        if (amount !== null) {
+          value = amount;
+          currencyRows.push(rows.length);
+        }
+      }
+      rows.push([context + field.label, value]);
     }
-    if(page.explanations)for(const [i,line] of page.explanations.split('\n').filter(Boolean).entries())
-      rows.push(['Payment explanations','Explanation '+(i+1),line,page.explanationsReviewed?'Reviewed':'OCR text']);
-    tables.push({name:'Page '+page.number,headers:['Section','Field','Value','Status'],rows,currencyRows,currencyColumn:2,widths:[26,36,64,18],note:''});
+    if (page.explanations) {
+      rows.push(['Payment explanations', page.explanations]);
+    }
+    if (doc.includeRaw) {
+      for (const [label, text] of [['Raw OCR text', page.text], ['Embedded PDF text', page.embeddedText]]) {
+        if (!text) continue;
+        // Excel limits text in a single cell to 32,767 characters.
+        for (const [index, part] of (text.match(/[\s\S]{1,30000}/g) || []).entries()) {
+          rows.push([index ? label + ' (continued)' : label, part]);
+        }
+      }
+    }
   }
-  for(const hospital of [false,true]){
-    const pages=(doc.pages||[]).filter(p=>(p.type==='Hospital claim')===hospital&&p.serviceLines?.length);
-    if(!pages.length)continue;
-    const headers=hospital?['Page','Line','Revenue code','Description','CPT / HCPCS','Modifier','Service date','Units','Charge (USD)','Non-covered (USD)']:['Page','Line','From','To','Place of service','CPT / HCPCS','Modifier','Diagnosis pointer','Charge (USD)','Units','Rendering NPI'];
-    const rows=pages.flatMap(p=>p.serviceLines.map(r=>hospital?[p.number,r.line,r.revenueCode,r.description,r.values[4],r.values[5],r.values[0],r.values[8],money(r.values[7]),money(r.nonCovered)]:[p.number,r.line,r.values[0],r.values[1],r.values[2],r.values[4],r.values[5],r.values[6],money(r.values[7]),r.values[8],r.values[11]]));
-    tables.push({name:hospital?'Hospital services':'Professional services',headers,rows,note:''});
-  }
-  const checks=(doc.pages||[]).flatMap(p=>(p.fields||[]).filter(f=>f.kind==='checkbox').flatMap(f=>(f.options||[]).map(o=>[p.number,f.label,o.label,o.state==='selected'?'Yes':o.state==='unselected'?'No':'Needs review'])));
-  if(checks.length)tables.push({name:'Checkboxes',headers:['Page','Field','Option','Selected'],rows:checks,widths:[10,34,24,18],note:''});
-  if(doc.verification){const v=doc.verification;tables.push({name:'Verification',headers:['Page','Field','Result'],rows:[['','Overall',v.status==='passed'?'Automatic checks passed':'Needs attention'],['','Checks',`${v.passedFields} of ${v.checkedFields} fields passed`],...v.issues.map(i=>[i.page,i.field===null?'Page check':doc.pages.find(p=>p.number===i.page)?.fields[i.field]?.label||'Field',i.message])],widths:[10,32,90],note:''});}
-  return tables.length?tables:[{name:'Results',headers:['Status'],rows:[['No structured data detected']],note:''}];
+  return [{name: 'Results', headers: ['Fields', 'Value'], rows, currencyRows, currencyColumn: 1, widths: [44, 72]}];
 }

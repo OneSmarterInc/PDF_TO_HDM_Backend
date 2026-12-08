@@ -1,13 +1,45 @@
 """Contract tests for the Django boundary, without touching a live database."""
 import json
 import uuid
+from contextlib import nullcontext
 from unittest.mock import patch
 from django.test import SimpleTestCase, RequestFactory
-from . import security, documents, accounts
+from . import security, documents, accounts, urls
+
+class ReadinessContracts(SimpleTestCase):
+    def test_health_accepts_load_balancer_target_host_but_requires_worker(self):
+        with patch.object(urls, 'one', return_value={'db': 1}), \
+             patch.object(urls.worker, 'call', side_effect=[{'status': 'ok'}, {'status': 'stopping'}]):
+            self.assertEqual(self.client.get('/healthz', HTTP_HOST='10.0.0.8:4317').status_code, 200)
+            self.assertEqual(self.client.get('/healthz', HTTP_HOST='10.0.0.8:4317').status_code, 503)
+        self.assertEqual(self.client.post('/healthz', HTTP_HOST='10.0.0.8:4317').status_code, 405)
+        self.assertEqual(self.client.get('/login', HTTP_HOST='10.0.0.8:4317').status_code, 400)
 
 class AuthenticationContracts(SimpleTestCase):
     def setUp(self):
         self.factory=RequestFactory()
+    def test_unsupported_auth_methods_have_allow_header(self):
+        for path in ('login', 'logout', 'password'):
+            response = self.client.get('/api/auth/'+path)
+            self.assertEqual(response.status_code, 405)
+            self.assertEqual(response.headers['Allow'], 'POST')
+        self.assertEqual(self.client.get('/api/auth/unknown').status_code, 404)
+    def test_pending_account_cannot_use_legacy_shared_password(self):
+        legacy = 'QaOnly-shared-42'
+        user = {'id': uuid.uuid4(), 'active': True, 'must_change_password': True,
+                'password_hash': security.password_hash(legacy)}
+        request = self.factory.post('/api/auth/login',
+                                    {'username': 'qa_user', 'password': legacy},
+                                    content_type='application/json', HTTP_ORIGIN=security.settings.APP_ORIGIN)
+        with patch.dict(security.os.environ, {'TEMPORARY_PASSWORD': legacy}), \
+             patch.object(security.transaction, 'atomic', side_effect=nullcontext), \
+             patch.object(security, 'rate_limit', return_value=1), \
+             patch.object(security, 'one', return_value=user), \
+             patch.object(security, 'audit'), patch.object(security, 'new_session') as session:
+            with self.assertRaises(security.ApiError) as error:
+                security.auth(request, 'login')
+        self.assertEqual(error.exception.status, 401)
+        session.assert_not_called()
     def test_existing_node_argon2_hash_format_is_accepted(self):
         hashed=security.password_hash('Migration!Example42')
         self.assertTrue(hashed.startswith('$argon2id$v=19$m=65536,t=3,p=1$'))
@@ -41,6 +73,20 @@ class AuthenticationContracts(SimpleTestCase):
 
 class DocumentContracts(SimpleTestCase):
     def setUp(self): self.factory=RequestFactory()
+    def test_cancel_succeeds_when_worker_is_down(self):
+        job_id, owner_id = uuid.uuid4(), uuid.uuid4()
+        actor = {'id': owner_id}
+        with patch.object(documents.transaction, 'atomic', side_effect=nullcontext), \
+                patch.object(documents, 'one', return_value={'status': 'processing'}) as delete, \
+                patch.object(documents, 'audit') as audit, \
+                patch.object(documents.worker, 'call', side_effect=security.ApiError(503, 'Offline')) as cancel:
+            response = documents.documents(self.factory.delete('/api/documents/'+str(job_id)), actor, str(job_id))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('owner_id=%s', delete.call_args.args[0])
+        self.assertEqual(delete.call_args.args[1], [job_id, owner_id])
+        cancel.assert_called_once_with('/jobs/'+str(job_id), 'DELETE')
+        self.assertEqual(audit.call_args.args[2], 'document_deleted')
+
     def test_other_owner_does_not_reach_worker(self):
         with patch.object(documents,'one',return_value=None),patch.object(documents.worker,'call') as call:
             with self.assertRaises(security.ApiError) as error:

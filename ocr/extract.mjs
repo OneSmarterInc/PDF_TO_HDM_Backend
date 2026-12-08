@@ -1,4 +1,12 @@
-import {formVersion} from './excel-data.mjs';
+import {formVersion} from '../excel/data.mjs';
+
+function isClaimInstructionPage(text) {
+  return /REFERS\s+TO\s+GOVERNMENT\s+PROGRAMS\s+ONLY/i.test(text)
+    && /PRIVACY\s+ACT\s+STATEMENT/i.test(text)
+    && /MEDICAID\s+PAYMENTS\s*\(PROVIDER\s+CERTIFICATION\)/i.test(text)
+    && !/PATIENT['’]?S\s+NAME\s*\(LAST\s+NAME/i.test(text);
+}
+
 export function classify(text) {
   if (/HEALTH\s+INSURANCE\s+CLAIM|FORM\s*1500/i.test(text)) return 'Professional claim';
   if (/TYPE\s+OF\s+BILL|REVENUE\s+CODE|STATEMENT\s+COVERS|PATIENT\s+CONTROL/i.test(text) || (/OCCURRENCE/i.test(text) && /PAYER\s+NAME|DOCUMENT\s+CONTROL/i.test(text))) return 'Hospital claim';
@@ -95,9 +103,13 @@ export function serviceLines(data,page) {
 
 export function organize(data, page) {
   const originalText = data.text || page.embeddedText || '';
-  const type = classify(originalText);
+  const type = isClaimInstructionPage(page.embeddedText || originalText)
+    ? 'Claim instructions'
+    : classify(originalText);
   const lines = getLines(data.blocks).map(l=>({...l,words:(l.words||[]).filter(w=>!isSideText(w,{...page,type}))}));
-  const text = lines.length?regionText(lines,page.width,page.height,[0,0,1,1]):originalText;
+  const text = type === 'Claim instructions' && page.embeddedText
+    ? page.embeddedText
+    : lines.length?regionText(lines,page.width,page.height,[0,0,1,1]):originalText;
   let zones;
   if (type === 'Professional claim') zones = [
     ['Insurance recipient', [0,.0,1,.11]],
@@ -119,7 +131,8 @@ export function organize(data, page) {
     const split = glossary ? glossary.bbox.y0 / page.height : .65;
     zones = [['Document details & transactions', [0,0,1,split]], ['Explanatory notes & remaining content', [0,split,1,1]]];
   }
-  const sections = zones.map(([title, box]) => ({title, text:regionText(lines,page.width,page.height,box)})).filter(s=>s.text.trim());
+  const sections = type === 'Claim instructions' ? [{title:'Claim instructions',text}]
+    : zones.map(([title, box]) => ({title, text:regionText(lines,page.width,page.height,box)})).filter(s=>s.text.trim());
   if (!sections.length) sections.push({title:'Page content',text});
   const uncertain = lines.flatMap(l=>l.words||[]).filter(w=>w.confidence < 60 && /[a-z0-9]/i.test(w.text)).map(w=>({text:w.text,confidence:Math.round(w.confidence),bbox:w.bbox}));
   return {number:page.number,type,text,sections,confidence:Math.round(data.confidence || 0),uncertain,width:page.width,height:page.height,rotationDegrees:page.rotationDegrees||0,embeddedText:page.embeddedText || ''};

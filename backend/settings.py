@@ -40,3 +40,13 @@ DATABASES = {'default': {'ENGINE': 'django.db.backends.postgresql', 'NAME': unqu
     'USER': unquote(url.username or ''), 'PASSWORD': unquote(url.password or ''),
     'HOST': url.hostname, 'PORT': url.port or 5432, 'OPTIONS': options,
     'CONN_MAX_AGE': 60, 'CONN_HEALTH_CHECKS': True}}
+
+LOCAL_READER = os.getenv('LOCAL_READER_NO_LOGIN') == '1'
+LOCAL_READER_HOST = origin.netloc
+LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
+if LOCAL_READER:
+    if (PRODUCTION or origin.hostname not in LOOPBACK_HOSTS
+            or os.getenv('HOST', '127.0.0.1') not in LOOPBACK_HOSTS
+            or url.hostname not in LOOPBACK_HOSTS):
+        raise ValueError('Login-free reader mode requires a local server and database.')
+    ALLOWED_HOSTS = [origin.hostname]

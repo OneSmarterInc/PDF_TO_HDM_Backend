@@ -6,7 +6,9 @@ class PortalMiddleware:
         self.get_response=get_response
     def __call__(self,request):
         request.request_id=str(uuid.uuid4())
-        request.get_host()  # Enforce ALLOWED_HOSTS even with the compatible custom session API.
+        # Load balancers probe the target's private IP, which can change on restart.
+        if request.path_info != '/healthz':
+            request.get_host()
         response=self.get_response(request)
         response['X-Request-ID']=request.request_id
         response['X-Content-Type-Options']='nosniff'

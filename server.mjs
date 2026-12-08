@@ -7,6 +7,6 @@ import {fileURLToPath} from 'node:url';
 const root=path.dirname(fileURLToPath(import.meta.url));
 const local=path.join(root,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python');
 const child=spawn(process.env.PYTHON_PATH||(existsSync(local)?local:'python'),[path.join(root,'run_portal.py')],{cwd:root,stdio:'inherit',env:process.env,windowsHide:true});
-child.on('error',()=>{console.error('Could not start Django. Install requirements.lock.txt.');process.exitCode=1;});
-child.on('exit',code=>{process.exitCode=code||0;});
+child.on('error',()=>{console.error('Could not start Django. Install requirements.txt.');process.exitCode=1;});
+child.on('exit',code=>{process.exitCode=code ?? 1;});
 for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>child.kill(signal));

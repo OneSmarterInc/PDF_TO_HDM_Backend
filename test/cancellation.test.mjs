@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {abortable} from '../cancellation.mjs';
+import {abortable} from '../ocr/cancellation.mjs';
 test('cancellation releases a stalled operation without waiting for OCR',async()=>{
  const controller=new AbortController();const pending=abortable(new Promise(()=>{}),controller.signal);
  controller.abort(new Error('Cancelled'));await assert.rejects(pending,/Cancelled/);

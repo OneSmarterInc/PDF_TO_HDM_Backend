@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import ExcelJS from 'exceljs';
-import {buildReadableExportData} from '../excel-data.mjs';
+import {buildReadableExportData} from './data.mjs';
 const [input,output,previewDir]=process.argv.slice(2);
 if(previewDir){
  // Preserve the optional developer-only raster preview command on its original runtime.

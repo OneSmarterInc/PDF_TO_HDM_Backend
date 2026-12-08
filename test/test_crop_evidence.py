@@ -1,7 +1,7 @@
 import sys,pathlib,unittest
 import cv2,numpy as np
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from crop_evidence import optional_cell_blank
+from ocr.crop_evidence import optional_cell_blank
 class BlankEvidenceTests(unittest.TestCase):
  def test_blank_and_small_print_remnant(self):
   image=np.full((80,500),255,np.uint8)

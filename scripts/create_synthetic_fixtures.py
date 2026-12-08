@@ -1,12 +1,16 @@
 """Synthetic data only. Positions are hand-chosen on the user's blank form."""
 from pathlib import Path
+import argparse
 from io import BytesIO
 import json
 from reportlab.pdfgen import canvas
 from pypdf import PdfReader,PdfWriter
 from PIL import Image
 import pypdfium2 as pdfium
-out=Path('test/fixtures');source=Path(r'C:\Users\Anshuman\Downloads\cms_1500_sample.pdf')
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('blank_form', type=Path)
+source = parser.parse_args().blank_form
+out = Path('test/fixtures')
 W,H=720,864
 cases=[
  dict(name='A',patient='MORGAN AVERY',dob='02 29 1988',insured='MORGAN AVERY',id='00123456789',address='24 MAPLE STREET',city='DENVER',state='CO',zip='802030012',tax='012345678',account='00001234',npi='1234567893',paid='50.00',total='200.75',balance='150.75',diagnoses=['250.00','401.9'],lines=[['01 02 26','01 02 26','11','99213','1','125.50','1'],['01 03 26','01 03 26','11','93000','2','75.25','1']],checks=['Medicare','Male','Self','Employment Yes','Auto No','Other No','Insured Male','Other plan No','Lab No','EIN','Assignment Yes']),

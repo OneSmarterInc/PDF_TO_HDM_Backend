@@ -6,6 +6,7 @@ export function verifyDocument(doc){
  const issues=[];let checked=0,passed=0;
  for(const p of doc.pages||[]){
   const fields=p.fields||[];
+  if (p.type === 'Claim instructions' && !fields.length) continue;
   const issue=(field,code,message)=>{if(!issues.some(i=>i.page===p.number&&i.field===field&&i.code===code))issues.push({page:p.number,field,code,message});};
   if(!supported.has(p.type)||!fields.length)issue(null,'unsupported','This page has no supported structured extraction to verify.');
   fields.forEach((f,i)=>{
@@ -15,7 +16,7 @@ export function verifyDocument(doc){
    if(f.kind==='checkbox'){
     const options=f.options||[],selected=options.filter(o=>o.state==='selected');
     if(!options.length||options.some(o=>o.state==='uncertain')||selected.length>1||f.value!==(selected[0]?.label||'None selected'))fail('checkbox','Checkbox marks or selection are ambiguous.');
-   }else if(f.value&&!f.reviewed&&!f.ocrCorroborated&&!['matched','consistent'].includes(f.status))fail('corroboration','The value lacks agreement between readings; format alone is not enough.');
+   }else if(f.value&&(!f.reviewed||f.manuallyConfirmed)&&!f.ocrCorroborated&&!['matched','consistent'].includes(f.status))fail('corroboration','The value lacks agreement between readings; format alone is not enough.');
    if(f.userEdited&&f.value!==(f.sourceCheckedValue??f.originalValue??f.rawValue??''))fail('source_difference','Saved correction differs from the source reading. Automatic checks cannot confirm this change against the PDF.');
    f.verification={status:messages.length?'attention':'passed',messages};if(!messages.length)passed++;
   });

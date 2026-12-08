@@ -1,9 +1,15 @@
 import {getLines,fieldRegions,isSideText} from './extract.mjs';
-import {formVersion} from './excel-data.mjs';
+import {formVersion} from '../excel/data.mjs';
 import {extractLegacy} from './legacy.mjs';
 const key=s=>String(s||'').normalize('NFKC').toUpperCase().replace(/[^A-Z0-9]/g,'');
 const clean=s=>String(s||'').normalize('NFKC').replace(/[|_~]/g,' ').replace(/\s+/g,' ').trim();
 const ignored=/^(?:NPI|MM|DD|YY|YYYY|[A-L][.]\s*[LI]?|SIGNED|DATE)$/i;
+const payerIndicator = /^(Release of information|Assignment of benefits)$/;
+const hospitalRecoveryLabel = /^(State|Release of information|Assignment of benefits)$/;
+
+export function needsHospitalCropRetry(page, field) {
+  return page.type === 'Hospital claim' && !field.value && hospitalRecoveryLabel.test(field.label);
+}
 export function readRegion(tokens,box,w,h){
   const selected=tokens.filter(t=>{
     const b=t.bbox,x=(b.x0+b.x1)/2/w,y=(b.y0+b.y1)/2/h;
@@ -16,6 +22,7 @@ export function readRegion(tokens,box,w,h){
 }
 export function normalizeReading(label,raw){
   let s=clean(raw);if(!s)return '';
+  if (payerIndicator.test(label)) return /^[YN]$/i.test(s) ? s.toUpperCase() : '';
   if(label==='Service description')s=s.replace(/-{2,}/g,'-');
   if(label==='Service dates as printed')s=s.replace(/[.,;:]+$/,'');
   if(/name/i.test(label))s=s.replace(/\s+,/g,',').replace(/^[‘’丨\s]+|[‘’丨\s]+$/g,'');
@@ -92,7 +99,8 @@ export function chooseReading(label,first,second){
 }
 export function applyVerification(pages,readings){
   for(const r of readings){
-    const field=pages.find(p=>p.number===r.page)?.fields[r.index];if(!field)continue;
+    const page=pages.find(p=>p.number===r.page);
+    const field=page?.fields[r.index];if(!field)continue;
     field.blankConfirmed=false;
     const variants=[...(r.variants||[r]),...(r.independent?[r.independent]:[])];
     const candidates=variants.filter(v=>v.confidence>=90).map(v=>normalizeReading(field.label,v.text)).filter(Boolean);
@@ -111,17 +119,26 @@ export function applyVerification(pages,readings){
     const numeric=/^(Date of birth|Total charges?|Balance due|Amount paid on claim|Charge|Days \/ units)$/i.test(field.label);
     const agrees=(v,threshold)=>!!v&&v.confidence>=threshold&&key(normalizeReading(field.label,v.text))===key(target);
     const independentValue=normalizeReading(field.label,r.independent?.text);
+    // A tight hospital cell can give a strong independent reading even when
+    // a table border lowers the neural crop score or obscures both page reads.
+    const hospitalCandidate = needsHospitalCropRetry(page, field)
+      && independentValue && r.independent.confidence >= 90
+      && (r.variants||[]).some(v=>v.confidence >= 75 && normalizeReading(field.label,v.text)===independentValue)
+      && ![...variants, ...(r.independentAttempts||[]), ...(field.sourceReadings||[]),
+           ...field.alternatives.slice(0,2).map(text=>({text,confidence:100}))]
+        .some(v=>v.confidence>=75 && normalizeReading(field.label,v.text) && normalizeReading(field.label,v.text)!==independentValue)
+      ? independentValue : '';
     const competing=[...(field.sourceReadings?.slice(1)||[]),...(r.independentAttempts||[])].some(v=>v.confidence>=75&&normalizeReading(field.label,v.text)&&key(normalizeReading(field.label,v.text))!==key(target));
     // A valid structured value read clearly on both neural views may be supported
     // by an independent reading whose score is reduced by residual form rules.
     // Never use this path for free text, weak primary readings, or conflicting values.
     const supportedNumeric=!!(numeric&&target&&agrees(field.sourceReadings?.[0],98)&&(r.variants||[]).some(v=>agrees(v,90))&&r.independent?.confidence>=75&&key(independentValue)===key(target)&&!competing);
-    field.ocrCorroborated=!!((consensus&&field.value&&key(field.value)===key(independent))||supportedNumeric);
-    field.verificationEvidence={independentConfidence:r.independent?.confidence||0,method:consensus?'independent agreement':supportedNumeric?'structured value agreement across page and close-ups':'insufficient agreement'};
+    field.ocrCorroborated=!!((consensus&&field.value&&key(field.value)===key(independent))||supportedNumeric||hospitalCandidate);
+    field.verificationEvidence={independentConfidence:r.independent?.confidence||0,method:consensus?'independent agreement':hospitalCandidate?'hospital cell agreement':supportedNumeric?'structured value agreement across page and close-ups':'insufficient agreement'};
     if(conflicting){
       field.value='';field.status='uncertain';field.reason='Close-up reading differs from the page reading; review the source';
     }else if(!field.value){
-      const candidate=candidates.find(c=>field.alternatives.slice(0,2).some(v=>key(normalizeReading(field.label,v))===key(c)))||(consensus?independent:'');
+      const candidate=hospitalCandidate||candidates.find(c=>field.alternatives.slice(0,2).some(v=>key(normalizeReading(field.label,v))===key(c)))||(consensus?independent:'');
       if(candidate){field.value=candidate;field.status='matched';field.reason='Page and magnified field readings agree';}
     }
   }

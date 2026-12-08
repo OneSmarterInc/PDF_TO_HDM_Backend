@@ -18,7 +18,7 @@ Review JSON files are imported idempotently; original files and backup archive r
 
 ## Backup and recovery
 
-Use PostgreSQL `pg_dump --format=custom --file=<protected-backup>` with migration credentials supplied through a protected PGPASSFILE, never command-line passwords. Back up the entire database (including bytea assets and reviews), migration files and secure configuration separately. Encrypt backups, restrict access and test restoration into a new empty database with `pg_restore --no-owner`; restore role grants via migrations. Do not restore over a live database without approval. Audit retention must be handled by an explicit operator policy, not normal application deletes. Retention defaults to the existing two-hour document lifetime; configure DOCUMENT_RETENTION_HOURS before deployment. Application accounts and audit history do not expire with documents.
+Use PostgreSQL `pg_dump --format=custom --file=<protected-backup>` with migration credentials supplied through a protected PGPASSFILE, never command-line passwords. Back up the entire database (including bytea assets and reviews), migration files and secure configuration separately. Encrypt backups, restrict access and test restoration into a new empty database with `pg_restore --no-owner`; restore role grants via migrations. Do not restore over a live database without approval. Audit retention must be handled by an explicit operator policy, not normal application deletes. Documents remain available until their owner deletes them. Sessions and backup retention are managed separately.
 
 ## Relationships
 
@@ -32,3 +32,4 @@ erDiagram
 ```
 
 The local live database is clarity_portal_live with runtime role clarity_live_app. The retained QA database is clarity_portal with role clarity_app; migration grants use the validated DATABASE_RUNTIME_ROLE setting. A separate restore-test database is retained; no existing database was deleted.
+Migration `002_saved_review_owners.sql` adds explicit access for imported reviews. Existing rows remain intact. An unassigned review is skipped and the document follows normal OCR. A migration operator can insert an approved `(sha256, owner_id)` pair into `saved_review_owners` after confirming provenance. The runtime role has read-only access to the mapping. Apply the migration before starting the new worker.

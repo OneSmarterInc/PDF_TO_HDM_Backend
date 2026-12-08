@@ -43,12 +43,6 @@
         1
       ],
       "Description": "Keep 0 until DB migration and admin initialization complete; exactly 1 afterwards"
-    },
-    "DocumentRetentionHours": {
-      "Type": "Number",
-      "Default": 2,
-      "MinValue": 1,
-      "MaxValue": 8760
     }
   },
   "Resources": {
@@ -373,12 +367,6 @@
               {
                 "Name": "TRUST_PROXY",
                 "Value": "alb"
-              },
-              {
-                "Name": "DOCUMENT_RETENTION_HOURS",
-                "Value": {
-                  "Fn::Sub": "${DocumentRetentionHours}"
-                }
               },
               {
                 "Name": "MAX_QUEUED_DOCUMENTS",

@@ -92,8 +92,22 @@ def identify(request):
 def origin_check(request):
     if request.headers.get('Origin') != settings.APP_ORIGIN:
         raise ApiError(403,'Request origin is not allowed.')
+
+LOCAL_READER_ID = uuid.UUID('526d65b9-e102-4d24-a229-c8b388ecf64b')
+
+def local_reader_user(request):
+    if (request.META.get('REMOTE_ADDR') not in settings.LOOPBACK_HOSTS
+            or request.get_host() != settings.LOCAL_READER_HOST
+            or any(header in request.headers for header in ('Forwarded', 'X-Forwarded-For', 'X-Forwarded-Host'))):
+        raise ApiError(403, 'The local reader is only available on this computer.')
+    user = one("SELECT * FROM users WHERE id=%s AND role='user' AND active", [LOCAL_READER_ID])
+    if not user:
+        raise ApiError(503, 'The local reader workspace has not been initialized.')
+    user['csrf'] = hmac.new(settings.SECRET_KEY.encode(), b'local-reader', hashlib.sha256).hexdigest()
+    return user
+
 def require_user(request, allow_password_change=False, admin=False):
-    user=identify(request)
+    user = local_reader_user(request) if settings.LOCAL_READER else identify(request)
     if not user:
         raise ApiError(401,'Please sign in.')
     if user['must_change_password'] and not allow_password_change:
@@ -115,7 +129,17 @@ def session_response(data, token, max_age=28800):
     return response
 def rate_limit(key):
     return one("INSERT INTO login_limits(key,attempts) VALUES(%s,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN 1 ELSE login_limits.attempts+1 END,window_started=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN now() ELSE login_limits.window_started END RETURNING attempts",[key])['attempts']
+
+AUTH_METHODS = {'login': 'POST', 'me': 'GET', 'logout': 'POST', 'password': 'POST'}
+
 def auth(request, action):
+    allowed = AUTH_METHODS.get(action)
+    if allowed is None:
+        raise ApiError(404, 'Authentication endpoint not found.')
+    if request.method != allowed:
+        response = JsonResponse({'error': 'Method not allowed.'}, status=405)
+        response['Allow'] = allowed
+        return response
     if action=='login' and request.method=='POST':
         origin_check(request)
         body=read_json(request)
@@ -132,6 +156,9 @@ def auth(request, action):
             raise ApiError(429,'Too many attempts. Try again in 15 minutes.')
         user=one('SELECT * FROM users WHERE username=%s',[username])
         valid=password_verify(user['password_hash'] if user else dummy_hash,password)
+        legacy_password = os.getenv('TEMPORARY_PASSWORD')
+        if valid and user and user['must_change_password'] and legacy_password:
+            valid = not hmac.compare_digest(password.encode(), legacy_password.encode())
         if not valid or not user or not user['active']:
             audit(request,{'username':username},'login_failed','authentication',metadata={'reason':'invalid_credentials'})
             raise ApiError(401,'Invalid username or password.')
@@ -164,6 +191,8 @@ def auth(request, action):
             raise ApiError(400,'Enter the current password.')
         with transaction.atomic():
             account=one('SELECT * FROM users WHERE id=%s FOR UPDATE',[user['id']])
+            if account['must_change_password'] and current == os.getenv('TEMPORARY_PASSWORD'):
+                raise ApiError(400, 'Ask your administrator for a new temporary password.')
             if not password_verify(account['password_hash'],current):
                 raise ApiError(400,'Current password is incorrect.')
             if password_verify(account['password_hash'],value) or value==os.getenv('TEMPORARY_PASSWORD'):

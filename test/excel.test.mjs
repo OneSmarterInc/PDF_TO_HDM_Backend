@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {money,formVersion,buildExportData} from '../excel-data.mjs';
+import {money,formVersion,buildExportData} from '../excel/data.mjs';
 test('never guesses ambiguous amounts or changes zero to missing',()=>{
   assert.equal(money('116400'),null);assert.equal(money('200 00'),200);assert.equal(money('0.00'),0);assert.equal(money('$1,164.00'),1164);assert.equal(money(') | 8 177 60'),null);
 });
