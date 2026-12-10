@@ -10,6 +10,8 @@ The latest local feature, security, failure-path and browser checks are recorded
 
 ## AWS team: start here
 
+PDF rendering has a 300-second timeout by default. Set `OCR_PDF_RENDER_TIMEOUT_SECONDS=300` in the backend task environment to make it explicit (valid range: 1–3600 seconds). This applies only to `render_pdf.py`; other OCR stages and load-balancer timeouts are separate. Rebuild and deploy the updated backend image to receive this setting, and restart the worker after later environment changes. Retry the affected PDF and check the stage-specific logs to verify whether the additional rendering time resolves the failure.
+
 - [CloudFormation template](deploy/aws-cloudformation.json): private single-task Fargate service and HTTPS load balancer. Desired count defaults to zero until preparation is complete.
 - [Database design](docs/DATABASE_DESIGN.md): schemas, roles, migration and backup procedures.
 - [General setup](docs/DEPLOYMENT.md): runtime configuration and local operation.

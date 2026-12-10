@@ -6,7 +6,7 @@ import {createPool,databaseError} from '../db/index.mjs';
 import {audit,passwordPolicy} from '../security.mjs';
 import http from 'node:http';
 import {availableParallelism} from 'node:os';
-import {serverConfig} from '../deployment-config.mjs';
+import {serverConfig,pdfRenderTimeoutMs} from '../deployment-config.mjs';
 
 import path from 'node:path';
 
@@ -54,6 +54,7 @@ const workerStartup = profiling ? performance.now() : 0;
 const {mode:modelMode,required:requireOvis,origin:localOvisOrigin} = ovisDeployment(process.env);
 
 const {port,host,origin}=serverConfig();
+const renderTimeoutMs=pdfRenderTimeoutMs();
 if(process.env.NODE_ENV==='production')passwordPolicy(process.env.TEMPORARY_PASSWORD);
 
 const platformPython=process.platform==='win32'?'Scripts/python.exe':'bin/python';
@@ -191,7 +192,7 @@ async function processDocument(slot, job, profile) {
       failureStage='render';
 
       step = now();
-      const rendered = await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:120000,windowsHide:true,maxBuffer:1024*1024});
+      const rendered = await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:renderTimeoutMs,windowsHide:true,maxBuffer:1024*1024});
 
       record(profile, 'renderProcessMs', step);
       if (profile) profile.previewScratchReadyAtMs = Date.now();

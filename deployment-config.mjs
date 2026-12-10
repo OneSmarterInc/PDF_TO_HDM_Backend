@@ -1,6 +1,12 @@
 import {readFileSync} from 'node:fs';
 import {isIP} from 'node:net';
 
+export function pdfRenderTimeoutMs(env=process.env) {
+ const seconds=Number(env.OCR_PDF_RENDER_TIMEOUT_SECONDS ?? 300);
+ if(!Number.isInteger(seconds)||seconds<1||seconds>3600)throw Error('OCR_PDF_RENDER_TIMEOUT_SECONDS must be an integer between 1 and 3600.');
+ return seconds*1000;
+}
+
 export function serverConfig(env=process.env) {
  const port=Number(env.PORT||4317),host=env.HOST||'127.0.0.1';
  if(!Number.isInteger(port)||port<1||port>65535)throw Error('PORT must be between 1 and 65535.');
