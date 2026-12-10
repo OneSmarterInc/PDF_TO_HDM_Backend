@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {applyVerification} from '../ocr/accuracy.mjs';
 import {verifyDocument} from '../ocr/auto-verify.mjs';
-import {createOvisReader,createConfiguredCropReader,createInferenceLimiter,ovisMode} from '../ocr/ovis-ocr.mjs';
+import {createOvisReader,createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisMode,ovisReady} from '../ocr/ovis-ocr.mjs';
 
 function compare(label, rapid, tesseract, ovis, {crop=true, group='Claim', modelReaderName}={}){
   const field={label,group,value:rapid,status:'matched',alternatives:[],confidence:99,rawValue:rapid};
@@ -159,6 +159,26 @@ test('single is the default and batching must be selected explicitly',()=>{
   assert.equal(ovisMode('independent'),'independent');
   assert.equal(ovisMode('composite'),'composite');
   assert.throws(()=>ovisMode('unknown'),/OCR_OVIS_MODE/);
+});
+
+test('production requires local Ovis and single mode, with independent reserved for opt-in experiments',()=>{
+  assert.throws(()=>ovisDeployment({NODE_ENV:'production'}),/requires a local Ovis/);
+  assert.throws(()=>ovisDeployment({NODE_ENV:'production',OCR_AI_API_KEY:'fake'}),/requires a local Ovis/);
+  const env={OCR_OVIS_ORIGIN:'http://127.0.0.1:8085'};
+  assert.equal(ovisDeployment({...env,NODE_ENV:'production'}).mode,'single');
+  assert.equal(ovisDeployment({...env,OCR_OVIS_MODE:'independent',OCR_REQUIRE_OVIS:'1'}).mode,'independent');
+  assert.throws(()=>ovisDeployment({...env,NODE_ENV:'production',OCR_OVIS_MODE:'independent'}),/requires OCR_OVIS_MODE=single/);
+  assert.throws(()=>ovisDeployment({...env,OCR_OVIS_MODE:'composite'}),/Composite OCR is disabled/);
+  assert.throws(()=>ovisDeployment({OCR_REQUIRE_OVIS:'1',OCR_OVIS_ORIGIN:'https://example.invalid'}),/loopback/);
+});
+
+test('model readiness requires successful health and the configured Ovis model alias',async()=>{
+  const origin='http://127.0.0.1:8085';
+  const fetcher=(url)=>Promise.resolve(Response.json(url.pathname==='/health'?{status:'ok'}:{data:[{id:'ovisocr3'}]}));
+  assert.equal(await ovisReady(origin,fetcher),true);
+  assert.equal(await ovisReady(origin,url=>url.pathname==='/health'?fetcher(url):Response.json({data:[{id:'wrong'}]})),false);
+  assert.equal(await ovisReady(origin,()=>Response.json({status:'ok',data:[{id:'ovisocr3'}]},{status:503})),false);
+  assert.equal(await ovisReady(origin,()=>Promise.reject(Error('connection unavailable'))),false);
 });
 
 test('configured API takes precedence and only authenticates the configured HTTPS endpoint',async t=>{

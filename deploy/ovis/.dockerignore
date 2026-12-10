@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!start-ovis.sh
+!healthcheck.sh
+!artifacts/
+!artifacts/bin/
+!artifacts/bin/**
+!artifacts/OvisOCR3-Q8_0.gguf
+!artifacts/mmproj-OvisOCR3-F16.gguf

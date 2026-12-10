@@ -90,7 +90,8 @@ def identify(request):
         user['csrf']=digest('csrf:'+token)
     return user
 def origin_check(request):
-    if request.headers.get('Origin') != settings.APP_ORIGIN:
+    origin = request.headers.get('Origin')
+    if origin != settings.APP_ORIGIN and (settings.LOCAL_READER or origin not in settings.FRONTEND_ALLOWED_ORIGINS):
         raise ApiError(403,'Request origin is not allowed.')
 
 LOCAL_READER_ID = uuid.UUID('526d65b9-e102-4d24-a229-c8b388ecf64b')

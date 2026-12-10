@@ -54,13 +54,51 @@ export function createInferenceLimiter(concurrency, maxWaiting) {
   };
 }
 
-export function createOvisReader(origin, options) {
+function localOvisUrl(origin) {
   const url = new URL(origin);
   if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
       url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw Error('OCR_OVIS_ORIGIN must be a loopback HTTP origin');
   }
-  return createCropReader(new URL('/v1/chat/completions', url), {model:'ovisocr3'}, {timeoutMs:60000,...options});
+  return url;
+}
+
+export function createOvisReader(origin, options) {
+  return createCropReader(new URL('/v1/chat/completions', localOvisUrl(origin)), {model:'ovisocr3'}, {timeoutMs:60000,...options});
+}
+
+export function ovisDeployment(env) {
+  const mode = ovisMode(env.OCR_OVIS_MODE);
+  const production = env.NODE_ENV === 'production';
+  const required = production || env.OCR_REQUIRE_OVIS === '1';
+  const external = Boolean(env.OCR_AI_API_KEY?.trim());
+  if (mode === 'composite' || (production && mode !== 'single')) {
+    throw Error('Composite OCR is disabled. Production requires OCR_OVIS_MODE=single.');
+  }
+  if (required && (external || !env.OCR_OVIS_ORIGIN)) {
+    throw Error('This OCR deployment requires a local Ovis model and no external provider key.');
+  }
+  const origin = !external && env.OCR_OVIS_ORIGIN ? localOvisUrl(env.OCR_OVIS_ORIGIN) : null;
+  return {mode, required, origin};
+}
+
+export async function ovisReady(origin, fetcher=fetch) {
+  if (!origin) return true;
+  const options = {redirect:'error',signal:AbortSignal.timeout(1200)};
+  async function json(path) {
+    const response = await fetcher(new URL(path, origin), options);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error('Ovis readiness request failed');
+    }
+    return response.json();
+  }
+  try {
+    const [health, models] = await Promise.all([json('/health'),json('/v1/models')]);
+    return health.status === 'ok' && Array.isArray(models.data) && models.data.some(model=>model.id === 'ovisocr3');
+  } catch {
+    return false;
+  }
 }
 
 export function createConfiguredCropReader(env, options) {

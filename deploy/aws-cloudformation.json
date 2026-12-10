@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "PDF Extractor HDM - single OCR task, HTTPS ALB, private Fargate; existing RDS and secret required",
+  "Description": "Claims PDF Reader API and required local Ovis inference; shared HTTPS ingress",
   "Parameters": {
     "VpcId": {
       "Type": "AWS::EC2::VPC::Id"
@@ -59,6 +59,11 @@
         1
       ],
       "Description": "Keep 0 until DB migration and admin initialization complete; exactly 1 afterwards"
+    },
+    "OvisImageUri": {
+      "Type": "String",
+      "AllowedPattern": ".+@sha256:[a-f0-9]{64}",
+      "Description": "Digest-pinned Ovis image built with deploy/ovis and the approved model artifacts"
     }
   },
   "Resources": {
@@ -216,9 +221,11 @@
         ],
         "DefaultActions": [
           {
-            "Type": "forward",
-            "TargetGroupArn": {
-              "Ref": "TargetGroup"
+            "Type": "fixed-response",
+            "FixedResponseConfig": {
+              "StatusCode": "503",
+              "ContentType": "text/plain",
+              "MessageBody": "Frontend not deployed"
             }
           }
         ]
@@ -309,8 +316,12 @@
           "FARGATE"
         ],
         "NetworkMode": "awsvpc",
-        "Cpu": {"Ref": "TaskCpu"},
-        "Memory": {"Ref": "TaskMemory"},
+        "Cpu": {
+          "Ref": "TaskCpu"
+        },
+        "Memory": {
+          "Ref": "TaskMemory"
+        },
         "RuntimePlatform": {
           "CpuArchitecture": "X86_64",
           "OperatingSystemFamily": "LINUX"
@@ -394,7 +405,29 @@
               },
               {
                 "Name": "OCR_JOB_CONCURRENCY",
-                "Value": {"Ref": "OcrJobConcurrency"}
+                "Value": {
+                  "Ref": "OcrJobConcurrency"
+                }
+              },
+              {
+                "Name": "OCR_OVIS_ORIGIN",
+                "Value": "http://127.0.0.1:8085"
+              },
+              {
+                "Name": "OCR_OVIS_MODE",
+                "Value": "single"
+              },
+              {
+                "Name": "OCR_REQUIRE_OVIS",
+                "Value": "1"
+              },
+              {
+                "Name": "OCR_NEURAL_THREADS",
+                "Value": "2"
+              },
+              {
+                "Name": "OCR_FIELD_PROCESSES",
+                "Value": "2"
               }
             ],
             "Secrets": [
@@ -434,6 +467,59 @@
               "Timeout": 8,
               "Retries": 3,
               "StartPeriod": 90
+            },
+            "DependsOn": [
+              {
+                "ContainerName": "ovis",
+                "Condition": "HEALTHY"
+              }
+            ]
+          },
+          {
+            "Name": "ovis",
+            "Image": {
+              "Ref": "OvisImageUri"
+            },
+            "Essential": true,
+            "ReadonlyRootFilesystem": true,
+            "User": "10001:10001",
+            "StartTimeout": 120,
+            "StopTimeout": 30,
+            "MountPoints": [
+              {
+                "SourceVolume": "temporary",
+                "ContainerPath": "/tmp",
+                "ReadOnly": false
+              }
+            ],
+            "LinuxParameters": {
+              "Capabilities": {
+                "Drop": [
+                  "ALL"
+                ]
+              }
+            },
+            "HealthCheck": {
+              "Command": [
+                "CMD",
+                "/opt/ovis/healthcheck.sh"
+              ],
+              "Interval": 20,
+              "Timeout": 6,
+              "Retries": 3,
+              "StartPeriod": 60
+            },
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "Logs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "ovis"
+              }
             }
           }
         ]
@@ -442,7 +528,7 @@
     "Service": {
       "Type": "AWS::ECS::Service",
       "DependsOn": [
-        "HttpsListener",
+        "ApiListenerRule",
         "DatabaseIngress"
       ],
       "Properties": {
@@ -523,6 +609,34 @@
         "ComparisonOperator": "GreaterThanOrEqualToThreshold",
         "TreatMissingData": "breaching"
       }
+    },
+    "ApiListenerRule": {
+      "Type": "AWS::ElasticLoadBalancingV2::ListenerRule",
+      "Properties": {
+        "ListenerArn": {
+          "Ref": "HttpsListener"
+        },
+        "Priority": 10,
+        "Conditions": [
+          {
+            "Field": "path-pattern",
+            "PathPatternConfig": {
+              "Values": [
+                "/api",
+                "/api/*"
+              ]
+            }
+          }
+        ],
+        "Actions": [
+          {
+            "Type": "forward",
+            "TargetGroupArn": {
+              "Ref": "TargetGroup"
+            }
+          }
+        ]
+      }
     }
   },
   "Outputs": {
@@ -555,6 +669,24 @@
     "TaskSecurityGroup": {
       "Value": {
         "Ref": "TaskSecurityGroup"
+      }
+    },
+    "HttpsListenerArn": {
+      "Value": {
+        "Ref": "HttpsListener"
+      }
+    },
+    "AlbSecurityGroupId": {
+      "Value": {
+        "Ref": "AlbSecurityGroup"
+      }
+    },
+    "ClusterArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Cluster",
+          "Arn"
+        ]
       }
     }
   }

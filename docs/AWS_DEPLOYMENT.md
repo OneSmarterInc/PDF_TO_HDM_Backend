@@ -1,10 +1,12 @@
 # PDF Extractor HDM — AWS deployment runbook
 
-**Security gate:** [SECURITY_REMEDIATION.md](SECURITY_REMEDIATION.md) records a prior image scan. Build and scan the current React/Django image, run Linux container qualification, and complete the staging checklist below before public deployment.
+Start with the [AWS team handover](production-readiness/aws-deployment-handover.md) and [two-repository deployment guide](production-readiness/split-repositories.md). The backend template requires an Ovis image digest and gates API readiness on the local third reader. After the API is healthy, deploy the independent frontend stack on the shared HTTPS listener.
+
+**Security gate:** [SECURITY_REMEDIATION.md](SECURITY_REMEDIATION.md) records a prior image scan. Build and scan the frontend, backend and Ovis images, run Linux container qualification with both backend image tags, and complete the staging checklist before public deployment.
 
 ## Architecture and release boundary
 
-Use the supplied Linux AMD64 Docker image, one ECS Fargate task (2 vCPU / 8 GiB initially), HTTPS Application Load Balancer, private RDS PostgreSQL, Secrets Manager and CloudWatch. PDFs, page images, results, sessions and audit events already persist in PostgreSQL; `.runtime` is disposable scratch space. No S3 migration or schema replacement is necessary for this release. Monitor RDS storage growth; large-scale document storage may warrant a separately tested S3 migration later.
+Use the Linux AMD64 images, one backend ECS Fargate task with the model sidecar (2 vCPU and 8 GiB initially), a separate frontend service, an HTTPS Application Load Balancer, private RDS PostgreSQL, Secrets Manager and CloudWatch. PostgreSQL stores PDFs, page images, results, sessions and audit events. The `.runtime` directory is disposable scratch space. Monitor RDS storage growth and restore performance.
 
 The worker takes a database advisory lease. **Desired task count must remain 1.** The template stops the old task before starting its replacement, so plan for a maintenance interruption. Test SIGTERM behavior and recovery in Linux staging. Interrupted work can be recovered from the original PDF in PostgreSQL. Verify this behavior before enabling any deployment strategy that overlaps workers.
 
@@ -30,21 +32,26 @@ npm run lint
 npm run typecheck
 npm run build
 docker build --platform linux/amd64 -t pdf-extractor-hdm:release .
+# Prepare and verify the local Ovis artifacts as described in the handover first.
+docker build --platform linux/amd64 -t pdf-to-hdm-ovis:release deploy/ovis
 $env:TEST_IMAGE="pdf-extractor-hdm:release"
+$env:TEST_OVIS_IMAGE="pdf-to-hdm-ovis:release"
 node scripts/scan-image.mjs pdf-extractor-hdm:release
+node scripts/scan-image.mjs pdf-to-hdm-ovis:release
 $env:TEST_FULL_OCR='1'
 node scripts/test-container.cjs
 ```
 
 The container test defaults to the `pdf-extracter-hdm:aws-candidate` image; set TEST_IMAGE=pdf-extractor-hdm:release to test your release tag. It creates only uniquely named disposable Docker resources, generates temporary test secrets, and exercises PostgreSQL TLS, migrations, login, OCR, Excel and restart recovery. It publishes localhost port 4320, so keep that port free. Dependencies and the Tesseract model are packaged; OCR does not need a runtime model download. The runtime uses digest-pinned Wolfi with Node 24 and Python 3.12; installation-only pip tooling is removed after dependency validation. Full OCR mode adds digital/scanned/skewed/blank fixtures and Excel exports. The scan rejects incomplete inventories and high/critical findings without advisory suppressions. Repeat both checks for every release image.
 
-Push the tested image to a private ECR repository with tag immutability and enhanced vulnerability scanning. Resolve its image digest. Use the digest (not a mutable tag) as ImageUri. Review the CloudFormation template and deploy through your normal change process with CAPABILITY_IAM and these parameters:
+Publish the reviewed backend and Ovis images to private ECR repositories with immutable tags and enhanced vulnerability scanning. Use their digests as `ImageUri` and `OvisImageUri`. Publish and deploy the separately built frontend using the backend stack outputs listed in the [split deployment guide](production-readiness/split-repositories.md). Review the backend change set with `CAPABILITY_IAM` and the parameters below.
 
 | Parameter | Value |
 |---|---|
 | VpcId / PublicSubnets / PrivateSubnets | Existing network IDs |
 | CertificateArn | ACM certificate for the public hostname |
 | ImageUri | ECR URI ending `@sha256:...` |
+| OvisImageUri | ECR URI ending `@sha256:...` for the approved cache-disabled Ovis sidecar |
 | AppOrigin | Exact `https://your-hostname`, without trailing slash |
 | RuntimeSecretArn | JSON runtime secret ARN |
 | DatabaseSecurityGroupId / DatabasePort | Private RDS group / 5432 normally |
@@ -66,7 +73,7 @@ Map your DNS alias to the ALB after staging checks. Secure cookies and CSRF chec
 
 ## Update, rollback and recovery
 
-Keep the previous image digest and configuration. Back up RDS before schema changes. Deploy a new immutable image during a maintenance window; allow the old task to release its lease. If the task fails health checks, ECS circuit-breaker rollback restores the prior task definition (once a successful deployment exists). Never roll back by deleting data or editing historical migrations. Recover a database into a new instance/database and validate before switching secrets. Changing a Secrets Manager value does not update already-running task environments: redeploy after rotation.
+Keep the previous compatible frontend digest and backend/Ovis pair with their task definitions. Back up RDS before schema changes. Schedule backend replacements in a maintenance window and let the old task release its lease. ECS circuit-breaker rollback requires a prior successful deployment. If the prior backend revision cannot meet the required-reader contract, suspend admissions and retain the database. Recover to a new instance or database and validate before switching secrets. Redeploy after secret rotation.
 
 No AWS staging run is claimed by local tests. Account IAM, ACM, DNS, VPC routes, actual RDS TLS, service quotas, ECR scan and operational alerts must be verified in the target AWS account before production sign-off.
 

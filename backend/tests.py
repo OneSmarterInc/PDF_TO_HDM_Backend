@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from contextlib import nullcontext
 from unittest.mock import patch
-from django.test import SimpleTestCase, RequestFactory
+from django.test import SimpleTestCase, RequestFactory, override_settings
 from . import security, documents, accounts, urls
 
 class ReadinessContracts(SimpleTestCase):
@@ -15,6 +15,34 @@ class ReadinessContracts(SimpleTestCase):
             self.assertEqual(self.client.get('/healthz', HTTP_HOST='10.0.0.8:4317').status_code, 503)
         self.assertEqual(self.client.post('/healthz', HTTP_HOST='10.0.0.8:4317').status_code, 405)
         self.assertEqual(self.client.get('/login', HTTP_HOST='10.0.0.8:4317').status_code, 400)
+
+    def test_unavailable_worker_model_keeps_backend_unready(self):
+        with patch.object(urls, 'one', return_value={'db':1}), \
+             patch.object(urls.worker, 'call', side_effect=security.ApiError(503, 'Unavailable.')):
+            self.assertEqual(self.client.get('/healthz', HTTP_HOST='10.0.0.8:4317').status_code, 503)
+
+@override_settings(FRONTEND_ALLOWED_ORIGINS=frozenset({'https://frontend.example.invalid'}), LOCAL_READER=False)
+class SplitFrontendCorsContracts(SimpleTestCase):
+    def test_only_the_exact_frontend_origin_can_preflight(self):
+        options = {'HTTP_HOST':'localhost','HTTP_ACCESS_CONTROL_REQUEST_METHOD':'POST',
+                   'HTTP_ACCESS_CONTROL_REQUEST_HEADERS':'content-type, x-csrf-token, x-batch-id'}
+        origin = 'https://frontend.example.invalid'
+        allowed = self.client.options('/api/documents', HTTP_ORIGIN=origin, **options)
+        self.assertEqual(allowed.status_code, 204)
+        self.assertEqual(allowed.headers['Access-Control-Allow-Origin'], origin)
+        self.assertEqual(allowed.headers['Access-Control-Allow-Credentials'], 'true')
+        denied = self.client.options('/api/documents', HTTP_ORIGIN='https://different.example.invalid', **options)
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn('Access-Control-Allow-Origin', denied.headers)
+        options['HTTP_ACCESS_CONTROL_REQUEST_HEADERS'] = 'x-worker-token'
+        denied = self.client.options('/api/documents', HTTP_ORIGIN=origin, **options)
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn('Access-Control-Allow-Origin', denied.headers)
+
+    def test_cors_does_not_grant_a_session(self):
+        response = self.client.get('/api/documents', HTTP_HOST='localhost', HTTP_ORIGIN='https://frontend.example.invalid')
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers['Access-Control-Allow-Origin'], 'https://frontend.example.invalid')
 
 class AuthenticationContracts(SimpleTestCase):
     def setUp(self):

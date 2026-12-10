@@ -33,3 +33,5 @@ __pycache__/
 uploads/
 private/
 *.private.*
+deploy/ovis/artifacts/
+*.gguf

@@ -37,7 +37,7 @@ import {abortable} from './cancellation.mjs';
 import {serialConsumer,streamFieldPages} from './pipeline.mjs';
 
 import {verifyDocument} from './auto-verify.mjs';
-import {createConfiguredCropReader,createInferenceLimiter,ovisMode} from './ovis-ocr.mjs';
+import {createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisReady} from './ovis-ocr.mjs';
 import {nextDocument} from './scheduling.mjs';
 
 
@@ -48,7 +48,7 @@ const root = path.dirname(ocrDir);
 const run = promisify(execFile);
 const profiling = process.env.OCR_PROFILE === '1';
 const workerStartup = profiling ? performance.now() : 0;
-const modelMode = ovisMode(process.env.OCR_OVIS_MODE);
+const {mode:modelMode,required:requireOvis,origin:localOvisOrigin} = ovisDeployment(process.env);
 
 const {port,host,origin}=serverConfig();
 if(process.env.NODE_ENV==='production')passwordPolicy(process.env.TEMPORARY_PASSWORD);
@@ -192,7 +192,7 @@ async function processDocument(slot, job, profile) {
       timed('renderMs');
 
       step = now();
-      const saved = job.forceFreshOcr ? null : await findSavedReview(pool, job.sha256, job.ownerId);
+      const saved = job.forceFreshOcr || requireOvis ? null : await findSavedReview(pool, job.sha256, job.ownerId);
 
       record(profile, 'savedReviewLookupMs', step);
       if(savedReviewMatches(saved,job.sha256,pages)){
@@ -678,7 +678,10 @@ const server=http.createServer(async(req,res)=>{
  if(!authorized(req))return json(res,403,{error:'Private worker access only.'});
  try{
  const url=new URL(req.url,'http://127.0.0.1');
- if(url.pathname==='/healthz')return json(res,200,{status:stopping?'stopping':'ok'});
+ if(url.pathname==='/healthz'){
+   if(stopping||!await ovisReady(localOvisOrigin))return json(res,503,{status:'unavailable'});
+   return json(res,200,{status:'ok'});
+ }
  if(stopping)return json(res,503,{error:'Worker restarting.'});
  if (url.pathname === '/jobs' && req.method === 'POST') {
   await body(req);

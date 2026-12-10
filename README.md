@@ -2,7 +2,7 @@
 
 A document-processing portal for uploading PDFs, reviewing automatically extracted information beside the original document, and exporting saved corrections to Excel, JSON or text.
 
-**Current architecture:** React frontend, Django/Waitress backend, PostgreSQL, and a private Node.js OCR/verification/Excel worker. See [migration and verification notes](docs/REACT_DJANGO_MIGRATION.md). Run `npm run build` before starting after frontend changes. The previous container/security qualification below describes the pre-migration image; a newly built image requires fresh release qualification.
+This repository owns the Django/Waitress API, PostgreSQL migrations, private Node.js OCR and export worker, and the local OvisOCR3 sidecar. The [React frontend](https://github.com/OneSmarterInc/PDF_TO_HDM_Frontend) builds and deploys separately. The [two-repository deployment guide](docs/production-readiness/split-repositories.md) describes the connection and release gates.
 
 The latest local feature, security, failure-path and browser checks are recorded in [comprehensive QA](docs/COMPREHENSIVE_QA.md).
 
@@ -27,11 +27,11 @@ The English OCR model is included for reproducible offline processing. Dependenc
 
 | Folder | Contents |
 | --- | --- |
-| `frontend/`, `public/` | React application, shared styles, and icons |
 | `backend/` | Django API and authentication |
 | `ocr/`, `models/` | Private Node worker, Python OCR helpers, and English model |
 | `excel/` | Workbook export |
 | `db/`, `deploy/` | PostgreSQL migrations and AWS configuration |
+| `deploy/ovis/` | Cache-disabled OvisOCR3 sidecar build and health probe |
 | `scripts/`, `test/`, `docs/` | Setup, verification, synthetic fixtures, and project guides |
 
 ## Local setup
@@ -62,7 +62,7 @@ npm run build
 python -m unittest discover -s test -p 'test_*.py'
 ```
 
-`node scripts/scan-image.mjs <image-tag>` scans the complete image and fails on high/critical findings or incomplete scan results. `node scripts/test-container.cjs` runs isolated Linux/PostgreSQL/TLS qualification using Docker. Set `TEST_FULL_OCR=1` to include all five synthetic PDF fixtures and real Excel exports. Set `TEST_IMAGE` to the image tag you built (the default is `pdf-extracter-hdm:aws-candidate`). It uses localhost port 4320 and disposable test containers.
+`node scripts/scan-image.mjs <image-tag>` scans an image and fails on high or critical findings or incomplete scan results. `node scripts/test-container.cjs` exercises Linux, PostgreSQL TLS and the Ovis sidecar using Docker. Set `TEST_IMAGE` and `TEST_OVIS_IMAGE` to the two local image tags and set `TEST_FULL_OCR=1` to include all five synthetic PDF fixtures and real Excel exports. It uses localhost port 4320 and disposable containers.
 
 Browser/infrastructure suites require an isolated `.env.qa`, QA accounts and port 4318. Optional four-page regression scripts take a local sample path through `TEST_SAMPLE_PDF`. Use the included synthetic fixtures for portable tests. Synthetic fixtures under `test/fixtures` and `demo-samples` contain generated example data. OCR fixture assertions do not guarantee perfect extraction for every possible PDF.
 

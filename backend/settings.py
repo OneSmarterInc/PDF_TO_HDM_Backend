@@ -8,14 +8,30 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / '.env', override=False)
 PRODUCTION = os.getenv('NODE_ENV') == 'production'
 APP_ORIGIN = os.getenv('APP_ORIGIN', 'http://127.0.0.1:4317')
-origin = urlsplit(APP_ORIGIN)
-if origin.scheme not in ('http', 'https') or origin.path or origin.query or origin.fragment or origin.username:
-    raise ValueError('APP_ORIGIN must be an exact HTTP(S) origin.')
-if PRODUCTION and origin.scheme != 'https':
-    raise ValueError('Production APP_ORIGIN must use HTTPS.')
+
+def exact_origin(value, name):
+    parsed = urlsplit(value)
+    parsed.port  # Validate any explicit port.
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.path or parsed.query
+            or parsed.fragment or parsed.username is not None or parsed.password is not None
+            or value != f'{parsed.scheme}://{parsed.netloc}' or '*' in parsed.netloc
+            or any(character.isspace() for character in value)):
+        raise ValueError(f'{name} must be an exact HTTP(S) origin.')
+    if PRODUCTION and parsed.scheme != 'https':
+        raise ValueError(f'Production {name} must use HTTPS.')
+    return parsed
+
+origin = exact_origin(APP_ORIGIN, 'APP_ORIGIN')
+API_ORIGIN = os.getenv('API_ORIGIN') or APP_ORIGIN
+api_origin = exact_origin(API_ORIGIN, 'API_ORIGIN')
+FRONTEND_ALLOWED_ORIGINS = frozenset(
+    exact_origin(value, 'FRONTEND_ALLOWED_ORIGINS').geturl()
+    for item in os.getenv('FRONTEND_ALLOWED_ORIGINS', '').split(',')
+    if (value := item.strip())
+)
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY') or secrets.token_hex(32)
 DEBUG = False
-ALLOWED_HOSTS = [origin.hostname, '127.0.0.1', 'localhost', '[::1]']
+ALLOWED_HOSTS = [origin.hostname, api_origin.hostname, '127.0.0.1', 'localhost', '[::1]']
 ROOT_URLCONF = 'backend.urls'
 INSTALLED_APPS = []
 MIDDLEWARE = ['backend.middleware.PortalMiddleware']
