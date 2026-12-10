@@ -37,7 +37,7 @@ Run migrations 006 and 007 before deploying the backend. Set `OCR_USER_API_KEY_S
 
 The upload page has a toggle, provider selector (OpenAI, Claude, Gemini), password field and Connect button. Connect sends a small text request to the selected model to validate credentials and account access; provider charges may apply. Only successful checks save the encrypted key. Failed checks preserve the prior settings. Disabling saves immediately and selects the server model. The server sends PDF field crops through the provider's native API. RapidOCR and Tesseract stay local. Reader selection happens when each document starts processing; already-running jobs retain their reader.
 
-Default models are `gpt-4.1-mini`, `claude-sonnet-4-5`, and `gemini-2.5-flash`. Operators can override them with `OCR_OPENAI_MODEL`, `OCR_CLAUDE_MODEL`, and `OCR_GEMINI_MODEL`. User input cannot override provider endpoints. Keys are never returned to the browser or saved to browser storage. A successful connection check does not guarantee future quota or document-processing success.
+Default models are `gpt-4.1-mini`, `claude-sonnet-4-5`, and `gemini-3.5-flash-lite`. Operators can override them with `OCR_OPENAI_MODEL`, `OCR_CLAUDE_MODEL`, and `OCR_GEMINI_MODEL`. User input cannot override provider endpoints. Keys are never returned to the browser or saved to browser storage. A successful connection check does not guarantee future quota or document-processing success.
 
 Provider protocols: [OpenAI vision](https://developers.openai.com/api/docs/guides/images-vision), [Claude vision](https://platform.claude.com/docs/en/build-with-claude/vision), [Gemini image understanding](https://ai.google.dev/gemini-api/docs/image-understanding).
 

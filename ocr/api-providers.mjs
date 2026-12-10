@@ -3,7 +3,7 @@ import {createExternalCropReader} from './ovis-ocr.mjs';
 export const providerIds = ['openai', 'claude', 'gemini'];
 export function providerConfig(id, env = {}) {
   if (!providerIds.includes(id)) return null;
-  const models = {openai:env.OCR_OPENAI_MODEL || 'gpt-4.1-mini', claude:env.OCR_CLAUDE_MODEL || 'claude-sonnet-4-5', gemini:env.OCR_GEMINI_MODEL || 'gemini-2.5-flash'};
+  const models = {openai:env.OCR_OPENAI_MODEL || 'gpt-4.1-mini', claude:env.OCR_CLAUDE_MODEL || 'claude-sonnet-4-5', gemini:env.OCR_GEMINI_MODEL || 'gemini-3.5-flash-lite'};
   return {id, model:models[id], endpoint:new URL(id === 'openai' ? 'https://api.openai.com/v1/chat/completions' : id === 'claude' ? 'https://api.anthropic.com/v1/messages' : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(models[id])}:generateContent`)};
 }
 
@@ -27,7 +27,9 @@ export function providerTransport(provider, apiKey, fetchImpl = fetch) {
       headers['x-goog-api-key'] = apiKey;
       body = {contents:[{role:'user',parts:content.map(part => part.type === 'image_url'
         ? {inlineData:{mimeType:'image/png',data:part.image_url.url.split(',')[1]}} : {text:part.text})}],
-      generationConfig:{maxOutputTokens:original.max_completion_tokens, thinkingConfig:{thinkingBudget:0},
+      generationConfig:{maxOutputTokens:Math.max(1024,original.max_completion_tokens),
+        ...(/^gemini-2\.5-flash/.test(provider.model) ? {thinkingConfig:{thinkingBudget:0}}
+          : /^gemini-3\.(1|5)-flash-lite$/.test(provider.model) ? {thinkingConfig:{thinkingLevel:'minimal'}} : {}),
         ...(schema ? {responseMimeType:'application/json',responseJsonSchema:schema} : {})}};
     }
     const response = await fetchImpl(provider.endpoint, {...options,headers,body:JSON.stringify(body),redirect:'error'});

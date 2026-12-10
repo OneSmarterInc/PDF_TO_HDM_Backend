@@ -78,3 +78,15 @@ for (const [status,payload,code] of [
  assert.ok(failure.message.includes('HTTP '+status));
  assert.ok(!failure.message.includes('secret-must-not-appear'));
 });
+
+test('Gemini defaults to the current replacement with compatible thinking parameters',async()=>{
+ const provider=providerConfig('gemini');
+ assert.equal(provider.model,'gemini-3.5-flash-lite');
+ let body;
+ await verifyProviderKey(provider,'test-key',async(_url,options)=>{
+  body=JSON.parse(options.body);
+  return Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text:'OK'}]}}]});
+ });
+ assert.deepEqual(body.generationConfig.thinkingConfig,{thinkingLevel:'minimal'});
+ assert.ok(body.generationConfig.maxOutputTokens>=1024);
+});
