@@ -31,6 +31,18 @@ Excel generation uses project-installed ExcelJS and the same existing worksheet 
 - For an isolated local comparison, build the app, stop the idle QA portal, and run `node scripts/test-parallel-ocr.cjs` from the repository root. The script uses only the local QA database guarded by `.env.qa`, compares one-worker extraction with two concurrent members submitting two PDFs each, checks result isolation, and cleans up the generated uploads and test access.
 - Configure service monitoring, `/healthz`, database backups, restore rehearsals, disk-space alerts and dependency patching. Keep logs and private credentials restricted. Audit history has no normal mutation endpoint; superusers still require operational controls and external archival for stronger tamper resistance.
 
+## Per-account OCR API keys
+
+Run migrations 006 and 007 before deploying the backend. Set `OCR_USER_API_KEY_SECRET` to a persistent 32-byte hex secret (Secrets Manager in ECS). Keep `OCR_OVIS_ORIGIN` configured and the deployment-wide `OCR_AI_API_KEY` unset. Users enter their own provider key in the upload page; no user API key goes in the backend environment. Preserve the encryption secret across restarts. Changing it or a provider model requires users to reconnect.
+
+The upload page has a toggle, provider selector (OpenAI, Claude, Gemini), password field and Connect button. Connect sends a small text request to the selected model to validate credentials and account access; provider charges may apply. Only successful checks save the encrypted key. Failed checks preserve the prior settings. Disabling saves immediately and selects the server model. The server sends PDF field crops through the provider's native API. RapidOCR and Tesseract stay local. Reader selection happens when each document starts processing; already-running jobs retain their reader.
+
+Default models are `gpt-4.1-mini`, `claude-sonnet-4-5`, and `gemini-2.5-flash`. Operators can override them with `OCR_OPENAI_MODEL`, `OCR_CLAUDE_MODEL`, and `OCR_GEMINI_MODEL`. User input cannot override provider endpoints. Keys are never returned to the browser or saved to browser storage. A successful connection check does not guarantee future quota or document-processing success.
+
+Provider protocols: [OpenAI vision](https://developers.openai.com/api/docs/guides/images-vision), [Claude vision](https://platform.claude.com/docs/en/build-with-claude/vision), [Gemini image understanding](https://ai.google.dev/gemini-api/docs/image-understanding).
+
+The external reader reduces local model inference for opted-in documents. The local model remains loaded to serve other accounts and pass readiness checks. Provider failures flag affected fields for review. Approve the provider for the workspace's document data before enabling the feature.
+
 ## Verification commands
 
 `npm test` runs only self-contained unit/workbook tests. `npm run typecheck` checks the new database/security/admin/audit/document-store modules with TypeScript's JavaScript checker; legacy/browser code is linted and tested rather than advertised as fully typed.

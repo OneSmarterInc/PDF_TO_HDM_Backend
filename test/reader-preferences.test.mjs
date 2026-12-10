@@ -1,0 +1,68 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createReaderPreferences} from '../ocr/reader-preferences.mjs';
+import {providerConfig,providerTransport,providerReader,verifyProviderKey} from '../ocr/api-providers.mjs';
+
+for (const id of ['openai','claude','gemini']) test(id+' uses native authentication and validates connection',async()=>{
+ const provider=providerConfig(id);
+ let captured;
+ const transport=providerTransport(provider,'test-key',async(url,options)=>{
+  captured={url,options,body:JSON.parse(options.body)};
+  return Response.json(id==='openai'?{choices:[{finish_reason:'stop',message:{content:'OK'}}]}:id==='claude'?{stop_reason:'end_turn',content:[{type:'text',text:'OK'}]}:{candidates:[{finishReason:'STOP',content:{parts:[{text:'OK'}]}}]});
+ });
+ const response=await transport(provider.endpoint,{method:'POST',body:JSON.stringify({model:provider.model,max_completion_tokens:32,messages:[{role:'user',content:[{type:'text',text:'read'},{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}]}]})});
+ assert.equal((await response.json()).choices[0].message.content,'OK');
+ assert.equal(captured.options.redirect,'error');
+ assert.equal(captured.url.protocol,'https:');
+ assert.ok(Object.values(captured.options.headers).includes(id==='openai'?'Bearer test-key':'test-key'));
+ assert.ok(JSON.stringify(captured.body).includes('AAAA'));
+ assert.equal(await verifyProviderKey(provider,'bad',async()=>new Response('',{status:401})),false);
+ assert.equal(await verifyProviderKey(provider,'bad',async()=>new Response('',{status:429})),false);
+ assert.equal(await verifyProviderKey(provider,'bad',async()=>{throw Error('network');}),false);
+});
+
+test('keys are verified before encrypted storage, isolated by user and provider, and disabled uses local',async()=>{
+ const rows=new Map();
+ const pool={async query(sql,[userId,enabled,encryptedKey,provider]){
+  const row=rows.get(userId);
+  if(sql.startsWith('SELECT'))return {rows:row?[row]:[]};
+  if(sql.startsWith('INSERT'))rows.set(userId,{enabled,encrypted_key:encryptedKey,provider});
+  if(sql.startsWith('DELETE'))rows.delete(userId);
+  if(sql.includes('enabled=false')){if(row)row.enabled=false;return {rows:row?[row]:[]};}
+ }};
+ const env={OCR_USER_API_KEY_SECRET:'71'.repeat(32)};
+ let accepted=true;
+ const options=createReaderPreferences(pool,env,new URL('http://127.0.0.1:8085'),{fetchImpl:async()=>accepted?Response.json({choices:[{finish_reason:'stop',message:{content:'OK'}}]}):new Response('',{status:401})});
+ const local=()=>{};
+ assert.equal(await options.update('one',{enabled:true,apiKey:'test-key',provider:'unknown'}),null);
+ assert.equal((await options.update('one',{enabled:true,apiKey:'test-key',provider:'openai'})).enabled,true);
+ const saved=rows.get('one');
+ assert.equal(saved.encrypted_key.includes('test-key'),false);
+ assert.equal((await options.readerFor('one',local)).readerName,'API model (gpt-4.1-mini)');
+ rows.set('two',{...saved});
+ assert.equal(await options.readerFor('two',local),local);
+ rows.set('one',{...saved,provider:'claude'});
+ assert.equal(await options.readerFor('one',local),local);
+ rows.set('one',saved);
+ accepted=false;
+ assert.equal(await options.update('one',{enabled:true,apiKey:'bad',provider:'gemini'}),null);
+ assert.equal(rows.get('one'),saved);
+ await options.update('one',{enabled:false});
+ assert.equal(await options.readerFor('one',local),local);
+ assert.equal((await options.get('one')).hasKey,true);
+ await options.remove('one');
+ assert.equal((await options.get('one')).hasKey,false);
+});
+
+for (const id of ['openai','claude','gemini']) test(id+' crop responses preserve validated field values',async()=>{
+ let raw='{"value":"00123"}';
+ const read=providerReader(providerConfig(id),'test-key',{fetchImpl:async()=>Response.json(id==='openai'
+  ? {choices:[{finish_reason:'stop',message:{content:raw}}]}
+  : id==='claude' ? {stop_reason:'end_turn',content:[{type:'text',text:raw}]}
+  : {candidates:[{finishReason:'STOP',content:{parts:[{text:raw}]}}]})});
+ const crop=new URL('./fixtures/legacy-A-preview.png',import.meta.url);
+ const signal=new AbortController().signal;
+ assert.equal((await read(crop,'Insured ID',signal)).text,'00123');
+ raw='{"wrong":"00123"}';
+ assert.equal((await read(crop,'Insured ID',signal)).state,'unreadable');
+});

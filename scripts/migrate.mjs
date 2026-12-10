@@ -20,7 +20,7 @@ try{
   }
   await c.query('REVOKE ALL ON SCHEMA public FROM PUBLIC');
   await c.query('GRANT USAGE ON SCHEMA public TO '+runtimeRole);
-  await c.query('GRANT SELECT,INSERT,UPDATE,DELETE ON users,sessions,login_limits,documents,document_assets TO '+runtimeRole);
+  await c.query('GRANT SELECT,INSERT,UPDATE,DELETE ON users,sessions,login_limits,documents,document_assets,user_ocr_preferences TO '+runtimeRole);
   await c.query('GRANT SELECT ON roles,saved_reviews,saved_review_owners TO '+runtimeRole);
   await c.query('GRANT SELECT,INSERT ON audit_logs TO '+runtimeRole);
   await c.query('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO '+runtimeRole);

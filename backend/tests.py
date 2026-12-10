@@ -44,6 +44,25 @@ class SplitFrontendCorsContracts(SimpleTestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.headers['Access-Control-Allow-Origin'], 'https://frontend.example.invalid')
 
+@override_settings(LOCAL_READER=False)
+class OcrPreferenceContracts(SimpleTestCase):
+    def test_key_updates_require_session_and_csrf_and_use_only_the_actor_id(self):
+        url = '/api/settings/ocr'
+        self.assertEqual(self.client.get(url).status_code, 401)
+        actor = {'id': uuid.uuid4(), 'csrf': 'test-csrf', 'role': 'user', 'must_change_password': False}
+        payload = {'enabled': True, 'apiKey': 'test-key'}
+        headers = {'HTTP_ORIGIN': security.settings.APP_ORIGIN, 'HTTP_X_CSRF_TOKEN': 'test-csrf'}
+        with patch.object(security, 'identify', return_value=actor), patch.object(urls.worker, 'call') as worker:
+            self.assertEqual(self.client.patch(url, payload, content_type='application/json').status_code, 403)
+            self.assertEqual(self.client.patch(url, {**payload, 'userId': 'another-user'}, content_type='application/json', **headers).status_code, 400)
+            self.assertEqual(self.client.patch(url, {**payload, 'apiKey': 'invalid key'}, content_type='application/json', **headers).status_code, 400)
+            worker.assert_not_called()
+            worker.return_value = {'enabled': True, 'hasKey': True}
+            response = self.client.patch(url, payload, content_type='application/json', **headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotContains(response, 'test-key')
+            worker.assert_called_once_with(f"/ocr-preferences/{actor['id']}", 'PATCH', payload, timeout=20, allowed_errors=(409,))
+
 class AuthenticationContracts(SimpleTestCase):
     def setUp(self):
         self.factory=RequestFactory()

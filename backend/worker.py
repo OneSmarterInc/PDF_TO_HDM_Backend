@@ -2,7 +2,7 @@ import os
 import requests
 from .security import ApiError
 
-def call(path, method='GET', data=None, binary=False, timeout=10):
+def call(path, method='GET', data=None, binary=False, timeout=10, allowed_errors=()):
     token=os.environ.get('OCR_WORKER_TOKEN','')
     if len(token)<32: raise ApiError(503,'Document worker is not configured.')
     try:
@@ -16,7 +16,7 @@ def call(path, method='GET', data=None, binary=False, timeout=10):
         if not isinstance(payload, dict):
             raise ApiError(503, 'Invalid document worker response. Please retry shortly.')
         if not response.ok:
-            status = response.status_code if response.status_code in (429, 503) else 503
+            status = response.status_code if response.status_code in (429, 503, *allowed_errors) else 503
             raise ApiError(status, payload.get('error', 'Document worker unavailable.'))
         return payload
     except requests.RequestException:

@@ -39,6 +39,7 @@ import {serialConsumer,streamFieldPages} from './pipeline.mjs';
 import {verifyDocument} from './auto-verify.mjs';
 import {createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisReady} from './ovis-ocr.mjs';
 import {nextDocument} from './scheduling.mjs';
+import {createReaderPreferences} from './reader-preferences.mjs';
 
 
 
@@ -69,8 +70,9 @@ if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
 }
 const modelParallelism = modelMode === 'independent' ? 2 : 1;
 const modelLimit = createInferenceLimiter(modelParallelism, (concurrency - 1) * modelParallelism);
-const readWithModel = createConfiguredCropReader(process.env, {limit:modelLimit});
-const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
+const defaultReaderEnv = process.env.OCR_USER_API_KEY_SECRET ? {...process.env, OCR_AI_API_KEY:''} : process.env;
+const defaultModelReader = createConfiguredCropReader(defaultReaderEnv, {limit:modelLimit});
+const readerPreferences = createReaderPreferences(pool, process.env, localOvisOrigin, {limit:modelLimit});
 const fieldProcesses = Number(process.env.OCR_FIELD_PROCESSES ?? (concurrency > 1 ? 1 : 2));
 if (![1, 2].includes(fieldProcesses)) throw Error('OCR_FIELD_PROCESSES must be 1 or 2');
 const tuningThreads = process.env.OCR_NEURAL_THREADS !== undefined || concurrency > 1;
@@ -178,6 +180,8 @@ async function processDocument(slot, job, profile) {
       }
       record(profile, 'claimWriteMs', step);
       if (profile) profile.processingAtMs = Date.now();
+      const readWithModel = await readerPreferences.readerFor(job.ownerId, defaultModelReader);
+      const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
       signal.throwIfAborted();
       job.status = 'processing'; job.message = 'Rendering PDF pages…';
 
@@ -683,6 +687,16 @@ const server=http.createServer(async(req,res)=>{
    return json(res,200,{status:'ok'});
  }
  if(stopping)return json(res,503,{error:'Worker restarting.'});
+ const preference = url.pathname.match(/^\/ocr-preferences\/([a-f0-9-]{36})$/);
+ if (preference) {
+  const userId = preference[1];
+  if (req.method === 'GET') return json(res,200,await readerPreferences.get(userId));
+  if (req.method === 'DELETE') return json(res,200,await readerPreferences.remove(userId));
+  if (req.method === 'PATCH') {
+   const settings = await readerPreferences.update(userId, await body(req));
+   return settings ? json(res,200,settings) : json(res,409,{error:'Could not connect. Check the provider, API key, model access and account credits, then retry.'});
+  }
+ }
  if (url.pathname === '/jobs' && req.method === 'POST') {
   await body(req);
   void discover();

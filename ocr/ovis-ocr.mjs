@@ -105,8 +105,12 @@ export function createConfiguredCropReader(env, options) {
   const apiKey = env.OCR_AI_API_KEY?.trim();
   if (!apiKey) return env.OCR_OVIS_ORIGIN ? createOvisReader(env.OCR_OVIS_ORIGIN, options) : null;
   if (/[^\x21-\x7e]/.test(apiKey)) throw Error('OCR_AI_API_KEY must be a valid bearer token');
+  return createExternalCropReader(externalCropProvider(env), apiKey, options);
+}
+
+export function externalCropProvider(env) {
   const model = env.OCR_AI_MODEL?.trim();
-  if (!model) throw Error('OCR_AI_MODEL is required when OCR_AI_API_KEY is set');
+  if (!model) throw Error('OCR_AI_MODEL is required for external OCR.');
   // URL.canParse avoids putting a malformed configured URL in a startup error.
   const configured = env.OCR_AI_ENDPOINT?.trim();
   const endpoint = configured && URL.canParse(configured) ? new URL(configured) : null;
@@ -114,10 +118,14 @@ export function createConfiguredCropReader(env, options) {
       endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
     throw Error('OCR_AI_ENDPOINT must be an HTTPS chat completions URL without credentials, query or fragment');
   }
+  return {endpoint, model};
+}
+
+export function createExternalCropReader({endpoint, model}, apiKey, options) {
   return createCropReader(endpoint, {model, apiKey}, options);
 }
 
-function createCropReader(endpoint, {model, apiKey}, {timeoutMs = 30000, reportRequest, limit} = {}) {
+function createCropReader(endpoint, {model, apiKey}, {timeoutMs = 30000, reportRequest, limit, fetchImpl} = {}) {
   const readerName = apiKey ? 'API model ('+model+')' : 'OvisOCR3';
 
   async function request(crop, prompt, suffix, keys, signal, queueMs, observe) {
@@ -133,7 +141,7 @@ function createCropReader(endpoint, {model, apiKey}, {timeoutMs = 30000, reportR
     let inferenceMs;
     let timedOut=false;
     try {
-      const response=await fetch(endpoint,{
+      const response=await (fetchImpl || fetch)(endpoint,{
         method:'POST',redirect:'error',
         headers:{'content-type':'application/json','x-request-id':requestId,
           ...(apiKey?{authorization:'Bearer '+apiKey}:{})},
