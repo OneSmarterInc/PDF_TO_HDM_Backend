@@ -1,8 +1,12 @@
-import sys, json, pathlib
+import sys, json, pathlib, os, time
+from contextlib import ExitStack, closing
 import pypdfium2 as pdfium
 import cv2
 import numpy as np
 from PIL import Image
+
+if os.getenv('OCR_LIMIT_OPENCV_THREADS') == '1':
+    cv2.setNumThreads(1)
 
 def straighten(image):
     gray=np.array(image.convert('L'))
@@ -18,25 +22,41 @@ def straighten(image):
 
 source, destination = sys.argv[1:3]
 folder = pathlib.Path(destination)
-pdf = pdfium.PdfDocument(source)
-if len(pdf) == 0:
-    raise ValueError('The PDF has no pages.')
-if len(pdf) > 30:
-    raise ValueError('Please upload a PDF with 30 pages or fewer.')
+clock = time.perf_counter if os.getenv('OCR_PROFILE') == '1' else lambda: 0
+timings = dict(pdfInspectionMs=0, pdfRasterMs=0, skewMs=0, previewEncodeAndWriteMs=0)
+started = clock()
 pages = []
-for index in range(len(pdf)):
-    page = pdf[index]
-    width, height = page.get_size()
-    scale = min(4.0, 3300 / max(width, height))
-    bitmap = page.render(scale=scale)
-    image = bitmap.to_pil()
-    image,rotation=straighten(image)
-    image.save(folder / f'page-{index + 1}.png')
-    textpage = page.get_textpage()
-    text = textpage.get_text_range()
-    pages.append({'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation})
-    textpage.close()
-    bitmap.close()
-    page.close()
-pdf.close()
+with pdfium.PdfDocument(source) as pdf:
+    page_count = len(pdf)
+    if page_count == 0:
+        raise ValueError('The PDF has no pages.')
+    if page_count > 30:
+        raise ValueError('Please upload a PDF with 30 pages or fewer.')
+    timings['pdfInspectionMs'] += (clock()-started)*1000
+    for index in range(page_count):
+        with ExitStack() as resources:
+            started = clock()
+            page = resources.enter_context(closing(pdf[index]))
+            width, height = page.get_size()
+            timings['pdfInspectionMs'] += (clock()-started)*1000
+            started = clock()
+            scale = min(4.0, 3300 / max(width, height))
+            bitmap = resources.enter_context(closing(page.render(scale=scale)))
+            original = resources.enter_context(bitmap.to_pil())
+            timings['pdfRasterMs'] += (clock()-started)*1000
+            started = clock()
+            image, rotation = straighten(original)
+            if image is not original:
+                resources.enter_context(image)
+            timings['skewMs'] += (clock()-started)*1000
+            started = clock()
+            image.save(folder / f'page-{index + 1}.png')
+            timings['previewEncodeAndWriteMs'] += (clock()-started)*1000
+            started = clock()
+            with closing(page.get_textpage()) as textpage:
+                text = textpage.get_text_range()
+            timings['pdfInspectionMs'] += (clock()-started)*1000
+            pages.append({'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation})
 (folder / 'pages.json').write_text(json.dumps(pages), encoding='utf-8')
+if os.getenv('OCR_PROFILE') == '1':
+    print('OCR_CHILD_TIMING:'+json.dumps(timings), flush=True)

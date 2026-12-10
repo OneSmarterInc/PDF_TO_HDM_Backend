@@ -7,6 +7,10 @@ from django.db import transaction
 from .db import one, query, decoded
 from .security import ApiError, read_json, safe_user, password_hash, audit
 
+AUDIT_SORTS = {'newest': 'created_at DESC, id DESC', 'oldest': 'created_at, id'}
+USER_SORTS = {**AUDIT_SORTS, 'newest': 'created_at DESC, id',
+              'name-asc': 'lower(full_name), id', 'name-desc': 'lower(full_name) DESC, id'}
+
 def pagination(request):
     try:
         page=int(request.GET.get('page') or 1)
@@ -31,12 +35,53 @@ def account_input(body):
 def temporary_credential():
     password = secrets.token_urlsafe(24)
     return password, password_hash(password)
+
+def overview():
+    counts = one("""SELECT count(*)::int AS total,
+                    count(*) FILTER (WHERE active)::int AS active,
+                    count(*) FILTER (WHERE NOT active)::int AS inactive,
+                    count(*) FILTER (WHERE created_at>now()-interval '7 days')::int AS recent,
+                    count(*) FILTER (WHERE role='admin')::int AS administrators,
+                    count(*) FILTER (WHERE role='user')::int AS members,
+                    count(*) FILTER (WHERE active AND must_change_password)::int AS password_changes
+                    FROM users""")
+    counts['documents'] = one("""SELECT count(*)::int AS total,
+                    count(*) FILTER (WHERE status='complete')::int AS ready,
+                    count(*) FILTER (WHERE status='queued')::int AS queued,
+                    count(*) FILTER (WHERE status='processing')::int AS processing,
+                    count(*) FILTER (WHERE status='error')::int AS failed,
+                    count(*) FILTER (WHERE status='cancelled')::int AS cancelled,
+                    count(*) FILTER (WHERE batch_id IS NOT NULL)::int AS batch_uploads
+                    FROM documents""")
+    counts.update(one("""SELECT count(*)::int AS events_today, now() AS refreshed_at
+                         FROM audit_logs WHERE created_at >=
+                         (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"""))
+    counts['documentActivity'] = query("""
+        WITH bounds AS (SELECT (now() AT TIME ZONE 'UTC')::date AS today),
+        daily AS (
+            SELECT (created_at AT TIME ZONE 'UTC')::date AS day,
+                   count(*) FILTER (WHERE action='document_created')::int AS uploads,
+                   count(*) FILTER (WHERE action='document_processed')::int AS completed
+            FROM audit_logs CROSS JOIN bounds
+            WHERE action IN ('document_created', 'document_processed')
+              AND created_at >= ((today-6)::timestamp AT TIME ZONE 'UTC')
+              AND created_at < ((today+1)::timestamp AT TIME ZONE 'UTC')
+            GROUP BY 1
+        )
+        SELECT today-i AS day, coalesce(daily.uploads,0) AS uploads,
+               coalesce(daily.completed,0) AS completed
+        FROM bounds CROSS JOIN generate_series(0,6) AS offsets(i)
+        LEFT JOIN daily ON daily.day=today-i
+        ORDER BY 1
+    """)
+    counts['recentUsers'] = query('SELECT id,username,full_name,role,active,created_at FROM users ORDER BY created_at DESC,id LIMIT 5')
+    counts['recentActivity'] = query("""SELECT id,actor_username,action,created_at FROM audit_logs
+                                        ORDER BY created_at DESC,id DESC LIMIT 5""")
+    return JsonResponse(counts)
+
 def accounts(request,actor,route):
     if route=='stats' and request.method=='GET':
-        counts=one("SELECT count(*)::int AS total,count(*) FILTER(WHERE active)::int AS active,count(*) FILTER(WHERE NOT active)::int AS inactive,count(*) FILTER(WHERE created_at>now()-interval '7 days')::int AS recent FROM users")
-        counts.update(one("SELECT count(*)::int AS events_today FROM audit_logs WHERE created_at>=date_trunc('day',now())"))
-        counts['recentUsers']=query('SELECT id,username,full_name,role,active,created_at FROM users ORDER BY created_at DESC,id LIMIT 5')
-        return JsonResponse(counts)
+        return overview()
     if route=='audit':
         if request.method!='GET':
             raise ApiError(405,'Audit history is read-only.')
@@ -44,13 +89,14 @@ def accounts(request,actor,route):
     if route=='users' and request.method=='GET':
         page,size,offset=pagination(request)
         role=request.GET.get('role',''); active=request.GET.get('active','')
-        if role and role not in ('admin','user') or active and active not in ('true','false'):
-            raise ApiError(400,'Invalid filter.')
+        order=USER_SORTS.get(request.GET.get('sort','newest'))
+        if role not in ('','admin','user') or active not in ('','true','false') or order is None:
+            raise ApiError(400,'Invalid user filter or sort order.')
         search='%'+request.GET.get('q','')[:120]+'%'
         params=[search,search,search,role,role,active,active]
         where="WHERE (username ILIKE %s OR full_name ILIKE %s OR email ILIKE %s) AND (%s='' OR role=%s) AND (%s='' OR active::text=%s)"
         total=one('SELECT count(*) FROM users '+where,params)['count']
-        rows=query('SELECT id,username,full_name,email,role,active,must_change_password,created_at,updated_at FROM users '+where+' ORDER BY created_at DESC,id LIMIT %s OFFSET %s',params+[size,offset])
+        rows=query('SELECT id,username,full_name,email,role,active,must_change_password,created_at,updated_at FROM users '+where+f' ORDER BY {order} LIMIT %s OFFSET %s',params+[size,offset])
         return JsonResponse({'rows':rows,'total':total,'page':page,'size':size})
     if route=='users' and request.method=='POST':
         body = account_input(read_json(request))
@@ -101,6 +147,9 @@ def accounts(request,actor,route):
     raise ApiError(404,'Administrative endpoint not found.')
 def activity(request):
     page,size,offset=pagination(request)
+    order=AUDIT_SORTS.get(request.GET.get('sort','newest'))
+    if order is None:
+        raise ApiError(400,'Invalid activity sort order.')
     start=request.GET.get('from') or None; end=request.GET.get('to') or None
     try:
         for value in (start,end):
@@ -117,6 +166,6 @@ def activity(request):
     if start: where+=" AND created_at >= %s::date AT TIME ZONE 'UTC'"; params.append(start)
     if end: where+=" AND created_at < (%s::date+interval '1 day') AT TIME ZONE 'UTC'"; params.append(end)
     total=one('SELECT count(*) FROM audit_logs '+where,params)['count']
-    rows=query('SELECT * FROM audit_logs '+where+' ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s',params+[size,offset])
+    rows=query('SELECT * FROM audit_logs '+where+f' ORDER BY {order} LIMIT %s OFFSET %s',params+[size,offset])
     for row in rows: row['metadata']=decoded(row['metadata'])
     return JsonResponse({'rows':rows,'total':total,'page':page,'size':size})

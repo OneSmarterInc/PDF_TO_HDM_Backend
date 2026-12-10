@@ -59,6 +59,13 @@ try {
   const copy = await pool.query('SELECT result,sha256 FROM documents WHERE id=$1',[newId]);
   assert.equal(copy.rows[0].sha256,sha256);
   assert.equal(copy.rows[0].result.forceFreshOcr,true);
+  await owner.getByRole('link',{name:'Continue in background'}).click();
+  await owner.getByRole('heading',{name:'My documents',exact:true}).waitFor();
+  await owner.getByRole('row',{name:/Previously reviewed/}).getByRole('link',{name:'Open',exact:true}).waitFor();
+  const newRow = owner.getByRole('row',{name:/Renamed duplicate/});
+  await newRow.getByText('Processing',{exact:true}).waitFor();
+  await newRow.getByRole('link',{name:'View progress'}).click();
+  await owner.waitForURL(`**/portal?document=${newId}`);
   await owner.locator('#cancel-job').click();
   await owner.getByRole('dialog').getByRole('button',{name:'Cancel processing',exact:true}).click();
   await owner.locator('#welcome').waitFor();
@@ -72,7 +79,48 @@ try {
   await other.getByRole('dialog').getByRole('button',{name:'Cancel processing',exact:true}).click();
   await other.locator('#welcome').waitFor();
 
-  console.log('PASS: exact duplicate detection ignores filename, saved copy opened in '+reopenMs+' ms, force-new creates independent OCR, and another account sees its own upload only.');
+  const editedPages = [{number:1,fields:[{label:'Patient name',value:'Saved synthetic edit',userEdited:true}]}];
+  await pool.query("UPDATE documents SET result=jsonb_set(result,'{pages}',$2) WHERE id=$1",[saved,JSON.stringify(editedPages)]);
+  const {rows:[savedBefore]} = await pool.query('SELECT status,result,version FROM documents WHERE id=$1',[saved]);
+  await owner.setViewportSize({width:390,height:844});
+  const names = ['First batch duplicate.pdf','Second batch duplicate.pdf','Third batch duplicate.pdf'];
+  await owner.locator('#file').setInputFiles(names.map(name=>({name,mimeType:'application/pdf',buffer:pdf})));
+  await owner.getByRole('button',{name:'Process 3 PDFs',exact:true}).click();
+  const first = owner.locator('.batch-files li').filter({hasText:'First batch duplicate.pdf'});
+  const second = owner.locator('.batch-files li').filter({hasText:'Second batch duplicate.pdf'});
+  const third = owner.locator('.batch-files li').filter({hasText:'Third batch duplicate.pdf'});
+  for (const row of [first,second,third]) {
+    await row.getByRole('button',{name:'Process again',exact:true}).waitFor();
+    assert.equal(await row.getByRole('link',{name:'Open saved copy'}).getAttribute('href'),'/portal?document='+saved);
+  }
+  assert.equal(await owner.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  const batchId = new URL(owner.url()).searchParams.get('batch');
+  const expectFreshUpload = name => owner.waitForResponse(response=>response.url()===base+'/api/documents' &&
+    response.request().method()==='POST' && response.status()===202 &&
+    response.request().headers()['x-file-name']===encodeURIComponent(name) &&
+    response.request().headers()['x-process-new-copy']==='1');
+  const firstAccepted = expectFreshUpload(names[0]);
+  await first.getByRole('button',{name:'Process again',exact:true}).click();
+  const firstId = (await (await firstAccepted).json()).id;
+  const bulkAccepted = Promise.all(names.slice(1).map(expectFreshUpload));
+  const processAll = owner.getByRole('button',{name:'Process all duplicates',exact:true});
+  await processAll.click();
+  await bulkAccepted;
+  await processAll.waitFor({state:'hidden'});
+  const copies = await pool.query('SELECT id,name,sha256,result FROM documents WHERE owner_id=$1 AND batch_id=$2',[users[0].id,batchId]);
+  assert.deepEqual(copies.rows.map(copy=>copy.name).sort(),names);
+  assert.equal(copies.rows.find(copy=>copy.name===names[0]).id,firstId);
+  assert.ok(copies.rows.every(copy=>copy.id!==saved && copy.sha256===sha256 && copy.result.forceFreshOcr===true));
+  assert.deepEqual((await pool.query('SELECT status,result,version FROM documents WHERE id=$1',[saved])).rows[0],savedBefore);
+  await owner.reload();
+  await first.waitFor();
+  await second.waitFor();
+  await third.waitFor();
+  await owner.getByRole('button',{name:'Cancel batch',exact:true}).click();
+  await owner.getByRole('dialog').getByRole('button',{name:'Cancel batch',exact:true}).click();
+  await owner.getByText('Cancelled',{exact:true}).first().waitFor();
+
+  console.log('PASS: single and bulk duplicate actions in the same batch, with the original saved result and edits preserved.');
 } finally {
   await browser.close();
   try {

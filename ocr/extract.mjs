@@ -1,6 +1,6 @@
 import {formVersion} from '../excel/data.mjs';
 
-function isClaimInstructionPage(text) {
+export function isClaimInstructionPage(text) {
   return /REFERS\s+TO\s+GOVERNMENT\s+PROGRAMS\s+ONLY/i.test(text)
     && /PRIVACY\s+ACT\s+STATEMENT/i.test(text)
     && /MEDICAID\s+PAYMENTS\s*\(PROVIDER\s+CERTIFICATION\)/i.test(text)

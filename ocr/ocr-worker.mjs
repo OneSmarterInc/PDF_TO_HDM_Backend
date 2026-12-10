@@ -5,6 +5,7 @@ import 'dotenv/config';
 import {createPool,databaseError} from '../db/index.mjs';
 import {audit,passwordPolicy} from '../security.mjs';
 import http from 'node:http';
+import {availableParallelism} from 'node:os';
 import {serverConfig} from '../deployment-config.mjs';
 
 import path from 'node:path';
@@ -24,18 +25,20 @@ import {promisify} from 'node:util';
 
 import {createWorker} from 'tesseract.js';
 
-import {organize} from './extract.mjs';
+import {isClaimInstructionPage,organize} from './extract.mjs';
 
 
-import {extractAccurate,applyVerification,applyCheckboxes,normalizeReading,needsHospitalCropRetry} from './accuracy.mjs';
+import {extractAccurate,chooseReading,applyVerification,applyCheckboxes,canSkipFieldCloseup,normalizeReading,needsHospitalCropRetry} from './accuracy.mjs';
 
 import {findSavedReview,savedReviewMatches} from './review-cache.mjs';
 
 import {abortable} from './cancellation.mjs';
 
-import {serialConsumer} from './pipeline.mjs';
+import {serialConsumer,streamFieldPages} from './pipeline.mjs';
 
 import {verifyDocument} from './auto-verify.mjs';
+import {createConfiguredCropReader,createInferenceLimiter,ovisMode} from './ovis-ocr.mjs';
+import {nextDocument} from './scheduling.mjs';
 
 
 
@@ -43,6 +46,9 @@ const ocrDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(ocrDir);
 
 const run = promisify(execFile);
+const profiling = process.env.OCR_PROFILE === '1';
+const workerStartup = profiling ? performance.now() : 0;
+const modelMode = ovisMode(process.env.OCR_OVIS_MODE);
 
 const {port,host,origin}=serverConfig();
 if(process.env.NODE_ENV==='production')passwordPolicy(process.env.TEMPORARY_PASSWORD);
@@ -57,21 +63,42 @@ const pool=createPool();
 await pool.query("SELECT name FROM roles WHERE name='admin'");
 await pool.query('SELECT 1 FROM saved_review_owners LIMIT 0');
 
-const jobs = new Map();
-
-const controllers = new Map();
-
-let active = false;
-let stopping=false;
-
-const maxQueued=Number(process.env.MAX_QUEUED_DOCUMENTS||3);
-if(!Number.isInteger(maxQueued)||maxQueued<1||maxQueued>100)throw Error('Invalid MAX_QUEUED_DOCUMENTS');
-
-const queue = [];
-
-let worker;
-
-let current;
+const concurrency = Number(process.env.OCR_JOB_CONCURRENCY ?? 1);
+if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
+  throw Error('OCR_JOB_CONCURRENCY must be an integer between 1 and 8');
+}
+const modelParallelism = modelMode === 'independent' ? 2 : 1;
+const modelLimit = createInferenceLimiter(modelParallelism, (concurrency - 1) * modelParallelism);
+const readWithModel = createConfiguredCropReader(process.env, {limit:modelLimit});
+const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
+const fieldProcesses = Number(process.env.OCR_FIELD_PROCESSES ?? (concurrency > 1 ? 1 : 2));
+if (![1, 2].includes(fieldProcesses)) throw Error('OCR_FIELD_PROCESSES must be 1 or 2');
+const tuningThreads = process.env.OCR_NEURAL_THREADS !== undefined || concurrency > 1;
+const neuralThreads = Number(process.env.OCR_NEURAL_THREADS ??
+  Math.min(4, Math.max(1, Math.floor(availableParallelism() / (3 * concurrency)))));
+if (tuningThreads && (!Number.isInteger(neuralThreads) || neuralThreads < 1 || neuralThreads > 4)) {
+  throw Error('OCR_NEURAL_THREADS must be an integer between 1 and 4');
+}
+const pythonEnv = {...process.env};
+if (!profiling || origin !== 'http://127.0.0.1:4318') delete pythonEnv.OCR_PROFILE_DETAIL;
+if (tuningThreads) pythonEnv.OCR_NEURAL_THREADS = String(neuralThreads);
+if (concurrency > 1) pythonEnv.OCR_LIMIT_OPENCV_THREADS = '1';
+// The isolated QA benchmark pins all thread settings across worker counts.
+const qaThreadProfile = profiling && origin === 'http://127.0.0.1:4318'
+  ? process.env.OCR_QA_THREAD_PROFILE : undefined;
+if (qaThreadProfile) {
+  if (!['current', 'bounded'].includes(qaThreadProfile)) throw Error('Invalid QA OCR thread profile');
+  const bounded = qaThreadProfile === 'bounded';
+  pythonEnv.OCR_LIMIT_OPENCV_THREADS = bounded ? '1' : '0';
+  if (bounded) pythonEnv.OCR_NEURAL_THREADS = '2';
+  else delete pythonEnv.OCR_NEURAL_THREADS;
+}
+const slots = Array.from({length: concurrency}, () => ({worker: null, running: null}));
+const lastServed = new Map();
+let dispatchOrder = 0;
+let scanning = false;
+let rescan = false;
+let stopping = false;
 
 let exporting=false;
 
@@ -101,21 +128,43 @@ function json(res, status, value) {
 
 }
 
-async function processQueue() {
+const profilingFile = profiling ? process.env.OCR_PROFILE_FILE : null;
+const now = () => profiling ? performance.now() : 0;
+let coordinatorSetupMs;
+function record(profile, key, start) {
+  if (profile) profile[key] = (profile[key] ?? 0) + now() - start;
+}
+function childTimings(profile, stdout) {
+  if (!profile) return;
+  const prefix = 'OCR_CHILD_TIMING:';
+  const index = stdout.startsWith(prefix) ? 0 : stdout.lastIndexOf('\n' + prefix) + 1;
+  if (!stdout.startsWith(prefix, index)) return;
+  try {
+    const values = JSON.parse(stdout.slice(index + prefix.length).split('\n', 1)[0]);
+    for (const [key, value] of Object.entries(values)) {
+      if (/^(?:pdf|skew|preview|rapid|crop|ovis)[a-zA-Z]*(?:Ms|Calls)$/.test(key) && Number.isFinite(value)) {
+        profile[key] = (profile[key] ?? 0) + value;
+      }
+    }
+  } catch { /* A missing diagnostic cannot fail extraction. */ }
+}
 
-  if(active) return;
+async function processDocument(slot, job, profile) {
+    const signal = slot.controller.signal;
+    const processingBegan = now();
+    let step = now();
+    function recognize(file, category) {
+      const started = now();
+      const output = category === 'tesseractPage'
+        ? slot.worker.recognize(file, {}, {text:true,blocks:true})
+        : slot.worker.recognize(file);
+      const pending = abortable(output, signal);
+      if (!profile) return pending;
+      profile[category + 'Calls'] = (profile[category + 'Calls'] ?? 0) + 1;
+      return pending.finally(() => record(profile, category + 'InferenceMs', started));
+    }
 
-  active = true;
-
-  while(queue.length&&!stopping) {
-
-    const job = queue.shift(); current = job;
-
-    if(job.cancelled){current=undefined;continue;}
-
-    const signal=controllers.get(job.id).signal;
-
-    const runJob=(file,args,options)=>run(file,args,{...options,signal});
+    const runJob=(file,args,options)=>run(file,args,{env:pythonEnv,...options,signal});
 
     const began=Date.now();job.timings={};let checkpoint=began;
 
@@ -123,23 +172,39 @@ async function processQueue() {
 
     try {
 
+      if (!await store.markProcessing(job)) {
+        job.cancelled = true;
+        return;
+      }
+      record(profile, 'claimWriteMs', step);
+      if (profile) profile.processingAtMs = Date.now();
+      signal.throwIfAborted();
       job.status = 'processing'; job.message = 'Rendering PDF pages…';
 
-      await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:120000,windowsHide:true,maxBuffer:1024*1024});
+      step = now();
+      const rendered = await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:120000,windowsHide:true,maxBuffer:1024*1024});
 
+      record(profile, 'renderProcessMs', step);
+      if (profile) profile.previewScratchReadyAtMs = Date.now();
+      childTimings(profile, rendered.stdout);
       const pages = JSON.parse(await fs.readFile(path.join(job.dir,'pages.json'),'utf8'));
 
       timed('renderMs');
 
+      step = now();
       const saved = job.forceFreshOcr ? null : await findSavedReview(pool, job.sha256, job.ownerId);
 
+      record(profile, 'savedReviewLookupMs', step);
       if(savedReviewMatches(saved,job.sha256,pages)){
 
         job.pages=saved.pages;job.sourceAudit=saved.sourceAudit;job.reviewApplied=true;job.total=pages.length;job.completed=pages.length;
 
+        step = now();
         for(const p of job.pages)for(const f of p.fields)f.sourceCheckedValue=f.value;verifyDocument(job);
+        record(profile, 'finalValidationMs', step);
+        if (profile) profile.savedReviewReused = true;
 
-        job.status='complete';job.message='Loaded saved review for this exact PDF';current=undefined;continue;
+        job.status='complete';job.message='Loaded saved review for this exact PDF';return;
 
       }
 
@@ -147,18 +212,49 @@ async function processQueue() {
 
       job.message='Reading pages with both OCR engines…';
 
-      const neuralTask=runJob(python,[path.join(ocrDir,'read_pages.py'),job.dir],{timeout:Math.max(180000,pages.length*90000),windowsHide:true,maxBuffer:1024*1024});
+      // Instruction pages already display the embedded text and have no claim
+      // fields. Tesseract still supplies their existing OCR diagnostics.
+      const neuralPages = pages.filter(page => !isClaimInstructionPage(page.embeddedText));
+      const ocrStarted = now();
+      const neuralStarted = now();
+      let neuralTask = neuralPages.length ? runJob(python, [path.join(ocrDir,'read_pages.py'), job.dir,
+        ...neuralPages.map(page => String(page.number))], {
+        timeout:Math.max(180000,neuralPages.length*90000), windowsHide:true, maxBuffer:1024*1024,
+      }) : Promise.resolve();
 
-      const tesseractTask=(async()=>{
+      if (profile && neuralPages.length) {
+        profile.rapidPageStartMs = neuralStarted - ocrStarted;
+        neuralTask = neuralTask.then(result => {
+          childTimings(profile, result.stdout);
+          return result;
+        }, error => {
+          profile.rapidPageExit = Number.isInteger(error.code) ? error.code : error.name;
+          profile.rapidPageAllocationFailure = /std::bad_alloc|MemoryError|failed to allocate|out of memory|insufficient memory|paging file is too small/i.test(error.stderr || '');
+          throw error;
+        }).finally(() => {profile.rapidPageEndMs = now() - ocrStarted;});
+      }
 
-      if(!worker) {
+      const tesseractStarted = now();
+      if (profile) {
+        profile.tesseractPageStartMs = tesseractStarted - ocrStarted;
+        profile.tesseractWarm = !!slot.worker;
+        profile.tesseractInitMs = 0;
+      }
+      let tesseractTask=(async()=>{
 
-        worker = await abortable(createWorker('eng', 1, {cachePath:path.join(root,'models'),cacheMethod:'readOnly',langPath:path.join(root,'models'),gzip:false,logger: info => {
-
-          if(current && info.status === 'recognizing text') current.pageProgress = Math.round(info.progress*100);
-
-        }}).then(w=>{if(signal.aborted){void w.terminate().catch(()=>{});throw signal.reason;}return w;}),signal);
-
+      if (!slot.worker) {
+        const initStarted = now();
+        signal.throwIfAborted();
+        slot.worker = await createWorker('eng', 1, {
+          cachePath: path.join(root, 'models'), cacheMethod: 'readOnly',
+          langPath: path.join(root, 'models'), gzip: false, logger: info => {
+            if (slot.document && info.status === 'recognizing text') {
+              slot.document.pageProgress = Math.round(info.progress * 100);
+            }
+          },
+        });
+        record(profile, 'tesseractInitMs', initStarted);
+        signal.throwIfAborted();
       }
 
       const results=[];
@@ -167,9 +263,11 @@ async function processQueue() {
 
         job.pageProgress=0;
 
-        await abortable(worker.setParameters({tessedit_pageseg_mode:'3',preserve_interword_spaces:'1'}),signal);
+        const parametersStarted = now();
+        await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'3',preserve_interword_spaces:'1'}),signal);
+        record(profile, 'tesseractPageParametersMs', parametersStarted);
 
-        const {data} = await abortable(worker.recognize(path.join(job.dir,`page-${page.number}.png`),{}, {text:true,blocks:true}),signal);
+        const {data} = await recognize(path.join(job.dir,`page-${page.number}.png`),'tesseractPage');
 
         results.push(data);
 
@@ -179,23 +277,50 @@ async function processQueue() {
 
       })();
 
+      if (profile) tesseractTask = tesseractTask.finally(() => {profile.tesseractPageEndMs = now() - ocrStarted;});
       let pageReadings;
 
       try{[,pageReadings]=await Promise.all([neuralTask,tesseractTask]);}
 
-      catch(e){controllers.get(job.id)?.abort(e);await Promise.allSettled([neuralTask,tesseractTask]);throw e;}
+      catch(e){slot.controller.abort(e);await Promise.allSettled([neuralTask,tesseractTask]);throw e;}
 
       timed('pageOcrMs');
+      record(profile, 'pageOcrWallMs', ocrStarted);
+      if (profile && neuralPages.length) {
+        const rapidEnd = profile.rapidPageEndMs;
+        const tessEnd = profile.tesseractPageEndMs;
+        profile.pageEngineOverlapMs = Math.max(0, Math.min(rapidEnd, tessEnd) - Math.max(profile.rapidPageStartMs, profile.tesseractPageStartMs));
+        profile.rapidFinishedBeforeJoinMs = Math.max(0, tessEnd - rapidEnd);
+        profile.tesseractFinishedBeforeJoinMs = Math.max(0, rapidEnd - tessEnd);
+      }
 
+      const selectReading = profile ? (label, first, second) => {
+        const started = now();
+        const chosen = chooseReading(label, first, second);
+        record(profile, 'pageReconciliationMs', started);
+        return chosen;
+      } : undefined;
+      if (profile) profile.pageReconciliationMs = 0;
       for(const [index,page] of pages.entries()){
 
         const data=pageReadings[index];
 
+        step = now();
         const organized = organize(data,page);
+        record(profile, 'fieldOrganizationMs', step);
 
-        const neural=JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
+        step = now();
+        const neural=isClaimInstructionPage(page.embeddedText) ? [] :
+          JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
 
-        Object.assign(organized,extractAccurate(neural,data,organized));
+        record(profile, 'rapidOutputReadMs', step);
+        step = now();
+        const beforeReconciliation = profile?.pageReconciliationMs ?? 0;
+        Object.assign(organized,extractAccurate(neural,data,organized,selectReading));
+        if (profile) {
+          profile.fieldExtractionMs = (profile.fieldExtractionMs ?? 0) +
+            now() - step - (profile.pageReconciliationMs - beforeReconciliation);
+        }
 
         job.pages.push(organized);
 
@@ -203,19 +328,51 @@ async function processQueue() {
 
       }
 
-      const pending=job.pages.flatMap(p=>p.fields.map((f,index)=>({page:p.number,index,label:f.label,bbox:f.bbox})));
+      const verificationStarted = now();
+      const selectiveCloseups = !readWithModel && process.env.OCR_SELECTIVE_CLOSEUPS === '1';
+      const pending = job.pages.flatMap(page => page.fields.flatMap((field, index) =>
+        selectiveCloseups && canSkipFieldCloseup(field) ? [] :
+          [{page:page.number, index, label:field.label, bbox:field.bbox,...(readWithModel?{ovis:modelMode}:{})}]));
+      if (selectiveCloseups) {
+        const totalFields = job.pages.reduce((total, page) => total + page.fields.length, 0);
+        console.info(`Selective close-ups: ${pending.length} checked, ${totalFields - pending.length} skipped`);
+      }
 
+      if (profile) profile.cropFieldsRequested = pending.length;
       if(pending.length){
 
         job.message='Zooming in and checking each field against two close-up readings…';
 
         job.verified=0;job.verifyTotal=pending.length;
 
-        const input=path.join(job.dir,'verify-input.json'),output=path.join(job.dir,'verify-output.json');
-
-        await fs.writeFile(input,JSON.stringify(pending));
-
         const readings=[];
+        const ovisReadings=new Map();
+        const ovisRequests=profile?[]:null;
+        let ovisCompleted=0;
+        const cropKey=({page,index})=>page+':'+index;
+        const profileRequest=profile ? request=>ovisRequests.push(request) : undefined;
+        const cropLabel=crop=>job.pages.find(page=>page.number===crop.page).fields[crop.index].label;
+        const readOne=crop=>readWithModel(path.join(job.dir,crop.file),cropLabel(crop),signal,profileRequest);
+        const saveModelReading=(crop,result)=>{
+          ovisReadings.set(cropKey(crop),result);
+          ovisCompleted++;
+          if(job.message===modelProgress) job.verified=ovisCompleted;
+        };
+        const modelLanes=readWithModel?Array.from({length:modelParallelism},()=>serialConsumer(async task=>{
+          signal.throwIfAborted();
+          if(!task.crops){
+            saveModelReading(task,await readOne(task));
+            return;
+          }
+          const keys=task.crops.map(crop=>({id:crop.id,field:cropLabel(crop)}));
+          const results=await readWithModel.composite(path.join(job.dir,task.file),keys,signal,profileRequest);
+          for(const crop of task.crops){
+            const attempted=results[crop.id];
+            if(attempted.state==='read'||attempted.error==='unreadable') saveModelReading(crop,attempted);
+            else saveModelReading(crop,{...await readOne(crop),previousAttempts:[attempted]});
+          }
+        })):[];
+        let nextModelLane=0;
 
         const consumer=serialConsumer(async reading=>{
 
@@ -224,15 +381,20 @@ async function processQueue() {
           const page = job.pages.find(p=>p.number===reading.page);
           const field = page?.fields[reading.index];
           const hospitalState = field?.label === 'State' && needsHospitalCropRetry(page,field);
-          await abortable(worker.setParameters({tessedit_pageseg_mode:reading.single&&!hospitalState?'7':'6',preserve_interword_spaces:'1'}),signal);
+          let parametersStarted = now();
+          await abortable(slot.worker.setParameters({tessedit_pageseg_mode:reading.single&&!hospitalState?'7':'6',preserve_interword_spaces:'1'}),signal);
+          record(profile, 'tesseractCropParametersMs', parametersStarted);
 
-          const {data}=await abortable(worker.recognize(path.join(job.dir,reading.cropFile)),signal);
+          const tesseractStarted=performance.now();
+          const {data}=await recognize(path.join(job.dir,reading.cropFile),'tesseractCrop');
 
           reading.independent={text:data.text,confidence:data.confidence};
           const needsMoreEvidence = data.confidence<90 || (hospitalState && !normalizeReading(field.label,data.text));
           if(reading.single&&needsMoreEvidence){
-            await abortable(worker.setParameters({tessedit_pageseg_mode:'8'}),signal);
-            const retry=await abortable(worker.recognize(path.join(job.dir,reading.cropFile)),signal);
+            parametersStarted = now();
+            await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'8'}),signal);
+            record(profile, 'tesseractCropRetryParametersMs', parametersStarted);
+            const retry=await recognize(path.join(job.dir,reading.cropFile),'tesseractCropRetry');
             reading.independentAttempts=[reading.independent,{text:retry.data.text,confidence:retry.data.confidence}];
             if(retry.data.confidence>data.confidence)reading.independent=reading.independentAttempts[1];
           }
@@ -241,41 +403,122 @@ async function processQueue() {
             const label=pending.find(p=>p.page===reading.page&&p.index===reading.index)?.label||'';
             reading.independentAttempts??=[reading.independent];
             for(const mode of ['7','8']){
-              await abortable(worker.setParameters({tessedit_pageseg_mode:mode}),signal);
-              const retry=await abortable(worker.recognize(path.join(job.dir,reading.smallCropFile)),signal);
+              parametersStarted = now();
+              await abortable(slot.worker.setParameters({tessedit_pageseg_mode:mode}),signal);
+              record(profile, 'tesseractCropRetryParametersMs', parametersStarted);
+              const retry=await recognize(path.join(job.dir,reading.smallCropFile),'tesseractCropRetry');
               const candidate={text:retry.data.text,confidence:retry.data.confidence};reading.independentAttempts.push(candidate);
               if(normalizeReading(label,candidate.text)&&(!normalizeReading(label,reading.independent.text)||candidate.confidence>reading.independent.confidence))reading.independent=candidate;
             }
           }
+          reading.independent.durationMs=performance.now()-tesseractStarted;
           readings.push(reading);job.verified=readings.length;job.verifyTotal=pending.length;
 
         });
 
-        const verification=runJob(python,[path.join(ocrDir,'verify_regions.py'),job.dir,input,output],{timeout:Math.max(120000,pending.length*5000),windowsHide:true,maxBuffer:32*1024*1024});
-
-        let buffer='',streamError;verification.child.stdout.setEncoding('utf8');
-
-        verification.child.stdout.on('data',chunk=>{
-
-          buffer+=chunk;let end;
-
-          while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end).trim();buffer=buffer.slice(end+1);if(line.startsWith('FIELD_RESULT:')){try{consumer.push(JSON.parse(line.slice(13)));}catch(e){streamError=e;}}}
-
+        const fieldPages = [...Map.groupBy(pending, field => field.page).values()];
+        const parallelism = fieldProcesses;
+        const batches = parallelism === 1 ? [pending] : fieldPages;
+        let verificationError;
+        try {
+          await streamFieldPages(batches, parallelism, async (fields, emit, pageSignal) => {
+            const page = fields[0].page;
+            const input = path.join(job.dir, `verify-input-${page}.json`);
+            const output = path.join(job.dir, `verify-output-${page}.json`);
+            const batchSignal = AbortSignal.any([signal, pageSignal]);
+            await fs.writeFile(input, JSON.stringify(fields), {signal:batchSignal});
+            const cropProcessStarted = now();
+            const verification = run(python, [path.join(ocrDir,'verify_regions.py'),job.dir,input,output], {
+              env:pythonEnv, signal:batchSignal, timeout:Math.max(120000,fields.length*5000), windowsHide:true, maxBuffer:32*1024*1024,
+            });
+            let buffer = '', streamError;
+            const streamed = [];
+            verification.child.stdout.setEncoding('utf8');
+            verification.child.stdout.on('data', chunk => {
+              buffer += chunk;
+              let end;
+              while ((end = buffer.indexOf('\n')) >= 0) {
+                const line = buffer.slice(0, end).trim();
+                buffer = buffer.slice(end + 1);
+                if (streamError || batchSignal.aborted) continue;
+                try {
+                  if (line.startsWith('OVIS_CROP:')||line.startsWith('OVIS_BATCH:')) {
+                    const separator=line.indexOf(':');
+                    modelLanes[nextModelLane++%modelLanes.length].push(JSON.parse(line.slice(separator+1)));
+                    continue;
+                  }
+                  if (!line.startsWith('FIELD_RESULT:')) continue;
+                  const reading = JSON.parse(line.slice(13));
+                  streamed.push([reading.page, reading.index]);
+                  emit(reading);
+                } catch (error) { streamError = error; }
+              }
+            });
+            const cropResult = await verification;
+            record(profile, 'rapidCropProcessMs', cropProcessStarted);
+            childTimings(profile, cropResult.stdout);
+            if (streamError) throw streamError;
+            const produced = JSON.parse(await fs.readFile(output, 'utf8'));
+            if (produced.length !== streamed.length || produced.some((reading, index) =>
+              reading.page !== streamed[index][0] || reading.index !== streamed[index][1])) {
+              throw Error('Incomplete field verification stream');
+            }
+          }, reading => consumer.push(reading));
+        } catch (error) {
+          verificationError = error;
+          slot.controller.abort(error);
+        }
+        const libraryResult=await consumer.drain().catch(error=>{
+          slot.controller.abort(error);
+          return {error};
         });
+        const librariesFinished=now();
 
-        let processError;try{await verification;}catch(e){processError=e;}
+        if(modelLanes.length){
+          step = now();
+          job.message=modelProgress;
+          job.verified=ovisCompleted;
+          const modelResults=await Promise.allSettled(modelLanes.map(lane=>lane.drain()));
+          const modelFailure=modelResults.find(result=>result.status==='rejected');
+          if(modelFailure) throw verificationError??libraryResult?.error??modelFailure.reason;
+          for(const reading of readings) reading.ovis=ovisReadings.get(cropKey(reading));
+          if(profile){
+            profile.ovisRead=readings.filter(reading=>reading.ovis?.state==='read').length;
+            profile.ovisUnreadable=readings.filter(reading=>reading.ovis?.state==='unreadable').length;
+            profile.ovisUnavailable=pending.length-profile.ovisRead-profile.ovisUnreadable;
+            profile.ovisRequests=ovisRequests.length;
+            profile.ovisTimeouts=ovisRequests.filter(request=>request.timedOut).length;
+            profile.ovisQueueMs=ovisRequests.reduce((sum,request)=>sum+request.queueMs,0);
+            if(ovisRequests.length){
+              profile.ovisFirstRequestAtMs=performance.timeOrigin+Math.min(...ovisRequests.map(request=>request.start));
+              profile.ovisLastRequestAtMs=performance.timeOrigin+Math.max(...ovisRequests.map(request=>request.end));
+            }
+            profile.ovisReadingMs=ovisRequests.reduce((sum,{start,end})=>sum+end-start,0);
+            profile.ovisOverlapMs=ovisRequests.reduce((sum,{start,end})=>sum+Math.max(0,Math.min(end,librariesFinished)-start),0);
+            let inFlight=0;
+            profile.ovisPeakInFlight=0;
+            const edges=ovisRequests.flatMap(({start,end})=>[[start,1],[end,-1]])
+              .sort(([first,firstDelta],[second,secondDelta])=>first-second||firstDelta-secondDelta);
+            for(const [,delta] of edges) profile.ovisPeakInFlight=Math.max(profile.ovisPeakInFlight,inFlight+=delta);
+            profile.ovisInferenceMs=ovisRequests.every(request=>Number.isFinite(request.inferenceMs))
+              ? ovisRequests.reduce((sum,request)=>sum+request.inferenceMs,0):null;
+          }
+          record(profile, 'ovisWaitAfterLibrariesMs', step);
+        }
+        if(verificationError||libraryResult?.error) throw verificationError??libraryResult.error;
+        step = now();
+        applyVerification(job.pages,readings,{compareOvis:Boolean(readWithModel),modelReaderName:readWithModel?.readerName,documentId:job.id});
+        record(profile, 'cropReconciliationMs', step);
 
-        await consumer.drain();if(processError)throw processError;if(streamError)throw streamError;
+      }else {
+        step = now();
+        applyVerification(job.pages,[]);
+        record(profile, 'cropReconciliationMs', step);
+      }
 
-        const produced=JSON.parse(await fs.readFile(output,'utf8'));
-
-        if(produced.length!==readings.length||produced.some((r,i)=>r.page!==readings[i].page||r.index!==readings[i].index))throw Error('Incomplete field verification stream');
-
-        applyVerification(job.pages,readings);
-
-      }else applyVerification(job.pages,[]);
-
+      record(profile, 'cropVerificationWallMs', verificationStarted);
       timed('fieldVerificationMs');
+      step = now();
 
       const checkRequests=job.pages.flatMap(p=>(p.checkboxRequests||[]).map(r=>({...r,page:p.number})));
 
@@ -293,9 +536,12 @@ async function processQueue() {
 
       }
 
+      record(profile, 'checkboxMs', step);
       timed('checkboxMs');job.timings.totalMs=Date.now()-began;
 
+      step = now();
       signal.throwIfAborted();job.message='Running automatic verification…';verifyDocument(job);job.status = 'complete'; job.message='All pages processed';
+      record(profile, 'finalValidationMs', step);
 
     } catch(e) {
 
@@ -310,27 +556,116 @@ async function processQueue() {
 
       console.error('Document processing failed:',job.id,e.code||e.name);
 
-      if(worker) {const failed=worker;worker=undefined;void failed.terminate().catch(()=>{});}
-
       }
 
     } finally {
 
-      if(!job.cancelled){job.persisting=true;try{const actor=(await pool.query('SELECT id,username,role FROM users WHERE id=$1',[job.ownerId])).rows[0];await store.save(job,actor,job.status==='complete'?'document_processed':job.status==='queued'?'document_interrupted':'document_failed',{status:job.status},{},job.status==='complete');}catch(e){job.status='error';job.message='Could not persist processing results. Retry this document.';console.error('Persistence failed:',e.code||e.name);}finally{job.persisting=false;}}
-      controllers.delete(job.id);
-
-      if(job.cancelled)await fs.rm(job.dir,{recursive:true,force:true,maxRetries:3,retryDelay:100}).catch(()=>{});
-
+      if (signal.aborted || job.status === 'error') await releaseEngine(slot);
+      if (!job.cancelled) {
+        job.persisting = true;
+        try {
+          const actorLookup = now();
+          const actor = (await pool.query('SELECT id,username,role FROM users WHERE id=$1', [job.ownerId])).rows[0];
+          record(profile, 'persistenceActorLookupMs', actorLookup);
+          const action = {complete:'document_processed',queued:'document_interrupted',error:'document_failed'}[job.status];
+          await store.save(job, actor, action, {status:job.status}, {}, job.status === 'complete', profile);
+          if (profile && job.status === 'complete') profile.assetsReadyAtMs = Date.now();
+        } catch (error) {
+          console.error('Persistence failed:', error.code || error.name);
+          // Recovery reads the durable row and retries work whose save did not commit.
+          slot.retryLater = true;
+        } finally {
+          job.persisting = false;
+        }
+      }
+      record(profile, 'activeProcessingThroughCommitMs', processingBegan);
     }
-
-    current=undefined;
-
-  }
-
-  active=false;
-
 }
 
+async function releaseEngine(slot) {
+  const worker = slot.worker;
+  slot.worker = null;
+  if (worker) await worker.terminate().catch(() => {});
+}
+
+async function runSlot(slot, candidate) {
+  const started = now();
+  const profile = profiling ? {
+    id:candidate.id, assignedAtMs:Date.now(), coordinatorSetupMs,
+    fieldProcesses, neuralThreadOverride: Number(pythonEnv.OCR_NEURAL_THREADS) || null,
+    limitOpenCvThreads: pythonEnv.OCR_LIMIT_OPENCV_THREADS === '1',
+  } : null;
+  try {
+    const job = await store.load(candidate.id, candidate.owner_id, profile);
+    if (profile && job) profile.createdAtMs = job.created;
+    if (!job || !['queued', 'processing'].includes(job.status) || slot.controller.signal.aborted) return;
+    job.status = 'queued';
+    job.pages = [];
+    slot.document = job;
+    await processDocument(slot, job, profile);
+  } catch (error) {
+    slot.retryLater = true;
+    console.error('OCR job setup failed:', error.code || error.name);
+  } finally {
+    await fs.rm(path.join(runtime, candidate.id), {recursive:true, force:true, maxRetries:3, retryDelay:100})
+      .catch(error => console.error('OCR scratch cleanup failed:', error.code || error.name));
+    const retryLater = slot.retryLater;
+    const outcome = retryLater ? 'retry' : slot.document?.status ?? 'unavailable';
+    slot.document = null;
+    if (profile) {
+      record(profile, 'slotWallMs', started);
+      profile.memoryAfterCleanup = process.memoryUsage();
+      const line = 'OCR_PROFILE_JOB:' + JSON.stringify({...profile,outcome});
+      try {
+        if (profilingFile) await fs.appendFile(profilingFile,line+'\n');
+        else console.info(line);
+      } catch { /* A diagnostic sink failure cannot fail extraction. */ }
+    }
+    slot.running = null;
+    slot.controller = null;
+    slot.retryLater = false;
+    if (!retryLater) void discover();
+  }
+}
+
+async function discover() {
+  if (stopping) return;
+  if (scanning) {
+    rescan = true;
+    return;
+  }
+  scanning = true;
+  try {
+    do {
+      rescan = false;
+      if (slots.every(slot => slot.running)) break;
+      const {rows} = await pool.query(
+        "SELECT id,owner_id FROM documents WHERE status IN ('queued','processing') ORDER BY created_at,id"
+      );
+      if (stopping) return;
+      const running = slots.filter(slot => slot.running).map(slot => slot.candidate);
+      const reserved = new Set(running.map(candidate => candidate.id));
+      const owners = new Set([...rows, ...running].map(candidate => candidate.owner_id));
+      for (const owner of lastServed.keys()) if (!owners.has(owner)) lastServed.delete(owner);
+      const candidates = rows.filter(candidate => !reserved.has(candidate.id));
+      const runningOwners = running.map(candidate => candidate.owner_id);
+      for (const slot of slots) {
+        if (slot.running || !candidates.length) continue;
+        const candidate = nextDocument(candidates, runningOwners, lastServed);
+        candidates.splice(candidates.indexOf(candidate), 1);
+        runningOwners.push(candidate.owner_id);
+        lastServed.set(candidate.owner_id, ++dispatchOrder);
+        slot.candidate = candidate;
+        slot.controller = new AbortController();
+        slot.running = runSlot(slot, candidate);
+      }
+    } while (rescan);
+  } catch (error) {
+    console.error('Worker discovery failed; retrying:', error.code || error.name);
+  } finally {
+    scanning = false;
+  }
+}
 
 
 // Private worker protocol. This listener never serves a browser or authenticates users.
@@ -339,35 +674,30 @@ if(!workerToken||workerToken.length<32)throw Error('OCR_WORKER_TOKEN must contai
 const workerPort=Number(process.env.OCR_WORKER_PORT||4319);
 const authorized=req=>{const token=Buffer.from(req.headers['x-worker-token']||''),expected=Buffer.from(workerToken);return token.length===expected.length&&timingSafeEqual(token,expected);};
 async function body(req){let size=0,chunks=[];for await(const chunk of req){size+=chunk.length;if(size>32*1024*1024)throw Error('Worker request too large');chunks.push(chunk);}return JSON.parse(Buffer.concat(chunks).toString()||'{}');}
-const loadingJobs=new Set();
-const cancelledJobs=new Set();
-async function enqueue(id,ownerId){
- if(jobs.has(id)||loadingJobs.has(id)||cancelledJobs.has(id))return;
- loadingJobs.add(id);
- try{
- const job = await store.load(id, ownerId);
- if (!job) return;
- if (cancelledJobs.has(id) || !['queued', 'processing'].includes(job.status)) {
-  await fs.rm(job.dir, {recursive:true, force:true}).catch(() => {});
-  return;
- }
- job.pages=[];job.status='queued';job.message='Waiting to process…';jobs.set(id,job);controllers.set(id,new AbortController());queue.push(job);void processQueue();
- }finally{loadingJobs.delete(id);cancelledJobs.delete(id);}
-}
 const server=http.createServer(async(req,res)=>{
  if(!authorized(req))return json(res,403,{error:'Private worker access only.'});
  try{
  const url=new URL(req.url,'http://127.0.0.1');
  if(url.pathname==='/healthz')return json(res,200,{status:stopping?'stopping':'ok'});
  if(stopping)return json(res,503,{error:'Worker restarting.'});
- if(url.pathname==='/jobs'&&req.method==='POST'){const b=await body(req);await enqueue(b.id,b.ownerId);return json(res,202,{ok:true});}
- const match=url.pathname.match(/^\/jobs\/([a-f0-9-]{36})$/);
- if(match){const job=jobs.get(match[1]);
-  if(req.method==='GET'){if(!job||['complete','error'].includes(job.status)&&!job.persisting)return json(res,200,{active:false});return json(res,200,{active:true,document:{...publicDocument(job),...(job.persisting?{status:'processing',message:'Saving verified results…'}:{})}});}
-  if(req.method==='DELETE'){
-   if (loadingJobs.has(match[1])) cancelledJobs.add(match[1]);
-   if(job){job.cancelled=true;job.status='cancelled';controllers.get(job.id)?.abort(new Error('Processing cancelled'));const pos=queue.indexOf(job);if(pos>=0)queue.splice(pos,1);if(current===job&&worker){const old=worker;worker=undefined;void old.terminate().catch(()=>{});}jobs.delete(job.id);if(current!==job){controllers.delete(job.id);await fs.rm(job.dir,{recursive:true,force:true});}}
-   return json(res,200,{ok:true});
+ if (url.pathname === '/jobs' && req.method === 'POST') {
+  await body(req);
+  void discover();
+  return json(res, 202, {ok:true});
+ }
+ const match = url.pathname.match(/^\/jobs\/([a-f0-9-]{36})$/);
+ if (match) {
+  const slot = slots.find(item => item.running && item.candidate.id === match[1]);
+  const job = slot?.document;
+  if (req.method === 'GET') {
+   if (!job || (['complete','error'].includes(job.status) && !job.persisting)) return json(res, 200, {active:false});
+   const state = job.persisting ? {status:'processing',message:'Saving verified results…'} : {};
+   return json(res, 200, {active:true,document:{...publicDocument(job), ...state}});
+  }
+  if (req.method === 'DELETE') {
+   if (job) job.cancelled = true;
+   slot?.controller.abort(new Error('Processing cancelled'));
+   return json(res, 200, {ok:true});
   }
  }
  if(url.pathname==='/verify'&&req.method==='POST'){const doc=await body(req);verifyDocument(doc);return json(res,200,doc);}
@@ -381,11 +711,34 @@ const server=http.createServer(async(req,res)=>{
  }catch(e){console.error('Worker operation failed:',e.code||e.name);if(!res.headersSent)json(res,500,{error:'Document worker could not complete the operation.'});}
 });
 server.requestTimeout=120000;server.headersTimeout=15000;
-// Database-backed discovery also covers uploads accepted while the worker was restarting.
-async function recover(){if(stopping)return;for(const row of (await pool.query("SELECT id,owner_id FROM documents WHERE status IN ('queued','processing') ORDER BY created_at")).rows)await enqueue(row.id,row.owner_id);}
-await recover();
-const discoveryTimer=setInterval(()=>recover().catch(()=>console.error('Worker discovery failed; retrying.')),2000).unref();
-const cleanupTimer=setInterval(async()=>{try{for(const [id,job] of jobs)if(['complete','error'].includes(job.status)&&!job.persisting){jobs.delete(id);await fs.rm(job.dir,{recursive:true,force:true}).catch(()=>{});}await pool.query("DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'");await pool.query("DELETE FROM login_limits WHERE window_started<now()-interval '1 day'");}catch{console.error('Scheduled cleanup failed; will retry.');}},60000).unref();
-server.listen(workerPort,'127.0.0.1',()=>console.log('Private OCR worker ready'));
-async function stop(){if(stopping)return;stopping=true;clearInterval(discoveryTimer);clearInterval(cleanupTimer);setTimeout(()=>process.exit(1),90000).unref();const drained=new Promise(resolve=>server.close(resolve));for(const c of controllers.values())c.abort(new Error('Server shutting down'));if(worker)await worker.terminate().catch(()=>{});while(active)await new Promise(resolve=>setTimeout(resolve,100));await drained;await fs.rm(runtime,{recursive:true,force:true});processLease.release();await pool.end();process.exit(0);}
+// PostgreSQL retains jobs while the coordinator is restarting or fully occupied.
+await discover();
+const discoveryTimer = setInterval(discover, 2000).unref();
+const cleanupTimer = setInterval(async () => {
+  try {
+    await pool.query("DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'");
+    await pool.query("DELETE FROM login_limits WHERE window_started<now()-interval '1 day'");
+  } catch { console.error('Session cleanup failed; will retry.'); }
+}, 60000).unref();
+server.listen(workerPort, '127.0.0.1', () => {
+  if (profiling) coordinatorSetupMs = now() - workerStartup;
+  console.log('Private OCR worker ready with %d document slots', concurrency);
+});
+
+async function stop() {
+  if (stopping) return;
+  stopping = true;
+  clearInterval(discoveryTimer);
+  clearInterval(cleanupTimer);
+  setTimeout(() => process.exit(1), 90000).unref();
+  const drained = new Promise(resolve => server.close(resolve));
+  for (const slot of slots) slot.controller?.abort(new Error('Server shutting down'));
+  await Promise.allSettled(slots.map(slot => slot.running));
+  await Promise.allSettled(slots.map(releaseEngine));
+  await drained;
+  await fs.rm(runtime, {recursive:true, force:true});
+  processLease.release();
+  await pool.end();
+  process.exit(0);
+}
 process.on('SIGINT',stop);process.on('SIGTERM',stop);

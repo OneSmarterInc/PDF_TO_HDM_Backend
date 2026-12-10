@@ -1,7 +1,10 @@
 """Read marks inside located checkbox borders; page text never determines selection."""
-import json,sys,pathlib
+import json,sys,pathlib,os
 import cv2
 import numpy as np
+
+if os.getenv('OCR_LIMIT_OPENCV_THREADS') == '1':
+    cv2.setNumThreads(1)
 
 def classify_inner(inner):
     ink=(inner<160).astype(np.uint8)

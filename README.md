@@ -50,7 +50,7 @@ See the [production readiness report](docs/PROJECT_PRODUCTION_READINESS_REPORT.m
 - Saved corrections exported to readable Excel, JSON or text; originals and results kept until the owner deletes them.
 - Administrator and user authentication, mandatory first-login password change, role and document ownership enforcement.
 - User management, searchable/paginated activity history and portal-owned confirmation dialogs.
-- Durable queue and restart recovery. One OCR job runs at a time.
+- Durable queue and restart recovery. A configurable OCR pool schedules documents fairly across users.
 
 ## Verification
 

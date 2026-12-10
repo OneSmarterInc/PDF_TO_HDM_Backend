@@ -1,8 +1,12 @@
 import hashlib
+import json
 import re
 import os
+import time
 import uuid
+from datetime import datetime
 from urllib.parse import unquote, quote
+from django.core.serializers.json import DjangoJSONEncoder
 from django.http import JsonResponse, HttpResponse
 from django.db import transaction
 from .db import one, query, decoded, encoded
@@ -10,30 +14,107 @@ from .security import ApiError, read_json, audit
 from .accounts import pagination
 from . import worker
 
+DOCUMENT_SORTS = {
+    'newest': 'created_at DESC, id DESC',
+    'oldest': 'created_at, id',
+    'name-asc': 'lower(name), id',
+    'name-desc': 'lower(name) DESC, id DESC',
+}
+
+def list_documents(request, owner_id):
+    page, size, offset = pagination(request)
+    name = request.GET.get('q', '').strip()
+    status = request.GET.get('status', '')
+    source = request.GET.get('source', '')
+    order = DOCUMENT_SORTS.get(request.GET.get('sort', 'newest'))
+    if (len(name) > 200 or status not in ('', 'queued', 'processing', 'complete', 'error')
+            or source not in ('', 'single', 'batch') or order is None):
+        raise ApiError(400, 'Invalid document filters or sort order.')
+
+    filters = ['owner_id=%s']
+    params = [owner_id]
+    if name:
+        filters.append('strpos(lower(name), lower(%s)) > 0')
+        params.append(name)
+    if status:
+        filters.append('status=%s')
+        params.append(status)
+    if source == 'single':
+        filters.append('batch_id IS NULL')
+    elif source == 'batch':
+        filters.append('batch_id IS NOT NULL')
+
+    where = ' AND '.join(filters)
+    rows = query(f'''SELECT id, name, status, created_at, batch_id FROM documents
+                     WHERE {where} ORDER BY {order} LIMIT %s OFFSET %s''', [*params, size, offset])
+    total = one(f'SELECT count(*) FROM documents WHERE {where}', params)['count']
+    return JsonResponse({'rows': rows, 'total': total, 'page': page, 'size': size})
+
 def document(row):
     data=decoded(row['result'])
     data.update(id=str(row['id']),name=row['name'],sha256=row['sha256'],status=row['status'],version=row['version'])
+    if row.get('batch_id'):
+        data['batch_id'] = str(row['batch_id'])
+    if 'created_at' in row:
+        created_at = row['created_at']
+        # Match JsonResponse's timestamp format before forwarding to the worker.
+        data['created_at'] = DjangoJSONEncoder().default(created_at) if isinstance(created_at, datetime) else created_at
     return data
+
+def parse_batch_id(value):
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        raise ApiError(400, 'Invalid document batch.')
+
+def ensure_queue_space(owner_id):
+    try:
+        limit = int(os.getenv('MAX_QUEUED_DOCUMENTS', '60'))
+        owner_limit = int(os.getenv('MAX_PENDING_DOCUMENTS_PER_USER', '20'))
+    except ValueError:
+        raise ApiError(503, 'Invalid document configuration.')
+    if not 1 <= limit <= 100 or not 1 <= owner_limit <= 100:
+        raise ApiError(503, 'Invalid document configuration.')
+    counts = one("""SELECT count(*) AS count, count(*) FILTER (WHERE owner_id=%s) AS owner_count
+                    FROM documents WHERE status IN ('queued','processing')""", [owner_id])
+    if counts['count'] >= limit:
+        raise ApiError(429, 'The processing queue is full. Please try again shortly.')
+    if counts['owner_count'] >= owner_limit:
+        raise ApiError(429, 'Your pending uploads are at capacity. Try again as your PDFs finish.')
+
 def documents(request,actor,suffix=''):
     if not suffix and request.method=='GET':
-        page,size,offset=pagination(request)
-        rows=query('SELECT id,name,status,created_at FROM documents WHERE owner_id=%s ORDER BY created_at DESC,id LIMIT %s OFFSET %s',[actor['id'],size,offset])
-        total=one('SELECT count(*) FROM documents WHERE owner_id=%s',[actor['id']])['count']
-        return JsonResponse({'rows':rows,'total':total,'page':page,'size':size})
+        if 'batch' in request.GET:
+            batch_id = parse_batch_id(request.GET['batch'])
+            rows = query("""SELECT id, name, status, created_at,
+                             CASE WHEN status='error' THEN result->>'message' END AS message
+                             FROM documents WHERE owner_id=%s AND batch_id=%s
+                             ORDER BY created_at,id LIMIT 100""", [actor['id'], batch_id])
+            return JsonResponse({'rows': rows})
+        return list_documents(request, actor['id'])
     if not suffix and request.method=='POST':
+        clock = time.perf_counter if os.getenv('OCR_PROFILE') == '1' else None
+        started = clock() if clock else 0
         data=request.body
+        body_read_at = clock() if clock else 0
         if len(data)>30*1024*1024: raise ApiError(413,'Maximum PDF size is 30 MB.')
         if b'%PDF-' not in data[:1024]: raise ApiError(400,'Choose a valid PDF file.')
-        limit=int(os.getenv('MAX_QUEUED_DOCUMENTS','3'))
-        if not 1<=limit<=100: raise ApiError(503,'Invalid document configuration.')
+        batch_id = parse_batch_id(request.headers['X-Batch-Id']) if 'X-Batch-Id' in request.headers else None
         job_id=str(uuid.uuid4()); name=unquote(request.headers.get('X-File-Name','Document.pdf'))[:200]
         checksum=hashlib.sha256(data).hexdigest()
         job={'id':job_id,'name':name,'sha256':checksum,'status':'queued','message':'Waiting to process…','pages':[],'completed':0,'total':0,'pageProgress':0}
         new_copy = request.headers.get('X-Process-New-Copy') == '1'
         if new_copy:
             job['forceFreshOcr'] = True
+        admission_started = clock() if clock else 0
         with transaction.atomic():
             query('SELECT pg_advisory_xact_lock(4317011)')
+            admission_locked = clock() if clock else 0
+            if batch_id and not new_copy:
+                existing = one('SELECT id FROM documents WHERE owner_id=%s AND batch_id=%s AND sha256=%s',
+                               [actor['id'], batch_id, checksum])
+                if existing:
+                    return JsonResponse({'duplicate': {'id': existing['id'], 'name': name}}, status=409)
             if not new_copy:
                 existing = one("""SELECT id,name,status FROM documents WHERE owner_id=%s AND sha256=%s
                                   ORDER BY CASE status WHEN 'complete' THEN 0 WHEN 'processing' THEN 1
@@ -41,23 +122,44 @@ def documents(request,actor,suffix=''):
                                [actor['id'], checksum])
                 if existing:
                     return JsonResponse({'duplicate': existing}, status=409)
-            count=one("SELECT count(*) FROM documents WHERE status IN ('queued','processing')")['count']
-            if count>=limit: raise ApiError(429,'The processing queue is full. Please try again shortly.')
-            query("INSERT INTO documents(id,owner_id,name,sha256,status,result) VALUES(%s,%s,%s,%s,'queued',%s)",[job_id,actor['id'],name,checksum,encoded(job)])
+            ensure_queue_space(actor['id'])
+            query("INSERT INTO documents(id,owner_id,name,sha256,status,result,batch_id) VALUES(%s,%s,%s,%s,'queued',%s,%s)",[job_id,actor['id'],name,checksum,encoded(job),batch_id])
             query("INSERT INTO document_assets(document_id,name,data) VALUES(%s,'input.pdf',%s)",[job_id,data])
             audit(request,actor,'document_created','documents',job_id)
+        committed = clock() if clock else 0
+        accepted_at = round(time.time()*1000) if clock else 0
         try: worker.call('/jobs','POST',{'id':job_id,'ownerId':str(actor['id'])})
         except ApiError: pass  # Durable discovery picks up the upload after worker recovery.
+        if clock:
+            ended = clock()
+            try:
+                print('OCR_PROFILE_UPLOAD:'+json.dumps({
+                    'id': job_id, 'acceptedAtMs': accepted_at,
+                    'bodyReadMs': round((body_read_at-started)*1000, 3),
+                    'uploadChecksMs': round((admission_started-body_read_at)*1000, 3),
+                    'admissionLockWaitMs': round((admission_locked-admission_started)*1000, 3),
+                    'admissionCommitMs': round((committed-admission_started)*1000, 3),
+                    'workerNotifyMs': round((ended-committed)*1000, 3),
+                    'handlerMs': round((ended-started)*1000, 3),
+                }), flush=True)
+            except OSError:
+                pass
         return JsonResponse({'id':job_id},status=202)
-    match=re.fullmatch(r'([a-f0-9-]{36})(?:/(original\.pdf|page-\d+\.png|export\.xlsx|exports/(?:txt|json)))?',suffix)
+    match=re.fullmatch(r'([a-f0-9-]{36})(?:/(original\.pdf|page-\d+\.png|export\.xlsx|exports/(?:txt|json)|retry))?',suffix)
     if not match: raise ApiError(404,'Document not found.')
     try: job_id=uuid.UUID(match[1])
     except ValueError: raise ApiError(404,'Document not found.')
     asset=match[2]
     if request.method=='DELETE' and not asset:
         with transaction.atomic():
-            deleted = one('DELETE FROM documents WHERE id=%s AND owner_id=%s RETURNING status',
-                          [job_id, actor['id']])
+            if request.GET.get('pending') == '1':
+                deleted = one("""DELETE FROM documents WHERE id=%s AND owner_id=%s
+                                  AND status IN ('queued','processing') RETURNING status""", [job_id, actor['id']])
+                if not deleted and one('SELECT 1 FROM documents WHERE id=%s AND owner_id=%s', [job_id, actor['id']]):
+                    raise ApiError(409, 'This document has already finished processing.')
+            else:
+                deleted = one('DELETE FROM documents WHERE id=%s AND owner_id=%s RETURNING status',
+                              [job_id, actor['id']])
             if not deleted:
                 raise ApiError(404, 'Document not found.')
             audit(request, actor, 'document_deleted', 'documents', job_id, {'status': deleted['status']})
@@ -69,6 +171,26 @@ def documents(request,actor,suffix=''):
         return JsonResponse({'ok':True,'cancelled':True})
     row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']])
     if not row: raise ApiError(404,'Document not found.')
+    if asset == 'retry' and request.method == 'POST':
+        with transaction.atomic():
+            query('SELECT pg_advisory_xact_lock(4317011)')
+            ensure_queue_space(actor['id'])
+            reset = {'id': str(job_id), 'name': row['name'], 'status': 'queued',
+                     'message': 'Waiting to process…', 'pages': [], 'completed': 0, 'total': 0,
+                     'pageProgress': 0, 'forceFreshOcr': True}
+            updated = one("""UPDATE documents SET status='queued',result=%s,version=version+1,updated_at=now()
+                             WHERE id=%s AND owner_id=%s AND status='error' RETURNING id""",
+                          [encoded(reset), job_id, actor['id']])
+            if not updated:
+                raise ApiError(409, 'Only a failed document can be retried.')
+            audit(request, actor, 'document_retried', 'documents', job_id)
+        try:
+            worker.call('/jobs', 'POST', {'id': str(job_id), 'ownerId': str(actor['id'])})
+        except ApiError:
+            pass
+        return JsonResponse({'id': job_id}, status=202)
+    if asset == 'retry':
+        raise ApiError(405, 'Method not allowed')
     if request.method=='PATCH' and not asset:
         return correct(request,actor,job_id)
     if asset and asset.startswith('exports/') and request.method=='POST':
@@ -92,7 +214,8 @@ def documents(request,actor,suffix=''):
     if row['status'] in ('queued','processing'):
         try:
             state=worker.call('/jobs/'+str(job_id))
-            if state.get('active'): return JsonResponse(state['document'])
+            if state.get('active'):
+                return JsonResponse({**state['document'], 'created_at': row['created_at'], 'batch_id': row['batch_id']})
             # Processing may have completed between the database and worker reads.
             row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']]) or row
         except ApiError: pass

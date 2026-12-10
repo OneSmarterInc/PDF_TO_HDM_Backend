@@ -1,6 +1,10 @@
 """Re-read disputed value cells from padded, border-cleaned crops."""
 
-import sys,json,pathlib,unicodedata
+import sys,json,pathlib,unicodedata,os,time
+from contextlib import closing
+detail = os.getenv('OCR_PROFILE_DETAIL') == '1'
+script_start = time.perf_counter() if detail else 0
+cpu_start = time.process_time() if detail else 0
 
 import cv2
 
@@ -12,12 +16,67 @@ from PIL import Image
 
 from rapidocr_onnxruntime import RapidOCR
 from crop_evidence import optional_cell_blank
+if detail:
+    from rapid_profile import attach
+    imports_ms = (time.perf_counter()-script_start)*1000
 
 folder=pathlib.Path(sys.argv[1]); jobs=json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
 
-engine=RapidOCR(intra_op_num_threads=2,inter_op_num_threads=2)
+if os.getenv('OCR_LIMIT_OPENCV_THREADS') == '1':
+    cv2.setNumThreads(1)
+neural_threads = os.getenv('OCR_NEURAL_THREADS')
+clock = time.perf_counter if os.getenv('OCR_PROFILE') == '1' else lambda: 0
+started = clock()
+engine=RapidOCR(intra_op_num_threads=min(2,int(neural_threads or '2')),
+                inter_op_num_threads=1 if neural_threads else 2)
+timings = dict(rapidCropInitMs=(clock()-started)*1000, cropRasterMs=0, cropPrepareMs=0,
+               rapidCropInferenceMs=0, rapidCropCalls=0, cropEncodeAndWriteMs=0, ovisImagePrepareMs=0)
+if detail:
+    timings['rapidCropImportsMs'] = imports_ms
+    attach(engine, 'rapidCrop', timings)
 
 out=[]; cache={}
+ovis_batch=[]
+
+def emit_ovis_batch():
+    if not ovis_batch:
+        return
+    started=clock()
+    if len(ovis_batch)==1:
+        print('OVIS_CROP:'+json.dumps(ovis_batch[0][0]),flush=True)
+    else:
+        # At most three full-size baseline crops with a numbered margin and a border.
+        row_width=688
+        rows=[]
+        for crop, image in ovis_batch:
+            row=np.full((image.shape[0]+12,row_width),255,dtype=np.uint8)
+            row[6:-6,44:44+image.shape[1]]=image
+            cv2.rectangle(row,(42,2),(row_width-2,row.shape[0]-3),0,1)
+            cv2.putText(row,crop['id'],(4,min(27,row.shape[0]-4)),cv2.FONT_HERSHEY_SIMPLEX,.65,0,2)
+            rows.append(row)
+        first=ovis_batch[0][0]
+        name=f"ovis-batch-{first['page']}-{first['index']}.png"
+        if cv2.imwrite(str(folder/name),np.vstack(rows)):
+            print('OVIS_BATCH:'+json.dumps({'file':name,'crops':[crop for crop,_ in ovis_batch]}),flush=True)
+        else:
+            for crop,_ in ovis_batch:
+                print('OVIS_CROP:'+json.dumps(crop),flush=True)
+    ovis_batch.clear()
+    timings['ovisImagePrepareMs'] += (clock()-started)*1000
+
+def render_crop_page(pdf, number, angle):
+    with closing(pdf[number-1]) as page:
+        width, height = page.get_size()
+        with closing(page.render(scale=min(8.0,6600/max(width,height)))) as bitmap:
+            with bitmap.to_pil() as image:
+                rendered = image.convert('RGB')
+    with rendered:
+        if angle:
+            with rendered.rotate(angle,resample=Image.Resampling.BICUBIC,expand=False,fillcolor='white') as rotated:
+                pixels = np.array(rotated)
+        else:
+            pixels = np.array(rendered)
+    return cv2.cvtColor(pixels,cv2.COLOR_RGB2BGR), width, height
 
 pdf=pdfium.PdfDocument(folder/'input.pdf')
 
@@ -28,25 +87,15 @@ for job in jobs:
     number=job['page']
 
     if number not in cache:
+        started = clock()
 
         cache.clear()  # Keep only one enlarged page in memory.
 
-        page=pdf[number-1]
-
-        page_width,page_height=page.get_size()
-
-        bitmap=page.render(scale=min(8.0,6600/max(page.get_size())))
-
-        rendered=bitmap.to_pil().convert('RGB')
-
         angle=pages[number-1].get('rotationDegrees',0)
+        cache[number],page_width,page_height=render_crop_page(pdf,number,angle)
+        timings['cropRasterMs'] += (clock()-started)*1000
 
-        if angle:rendered=rendered.rotate(angle,resample=Image.Resampling.BICUBIC,expand=False,fillcolor='white')
-
-        cache[number]=cv2.cvtColor(np.array(rendered),cv2.COLOR_RGB2BGR)
-
-        bitmap.close();page.close()
-
+    started = clock()
     image=cache[number];b=job['bbox'];height,width=image.shape[:2]
 
     original=pages[number-1]
@@ -54,12 +103,34 @@ for job in jobs:
     x0,y0,x1,y1=[int(round(b[k]*(width/original['width'] if k.startswith('x') else height/original['height']))) for k in ['x0','y0','x1','y1']]
 
     crop=image[max(0,y0):min(height,y1),max(0,x0):min(width,x1)].copy()
+    del image
 
     if crop.size==0:continue
 
     gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
 
     original_gray=gray.copy()
+    crop_file=f"zoom-{number}-{job['index']}.png"
+    if job.get('ovis'):
+        model_started=clock()
+        model_file='ovis-'+crop_file
+        # Give the vision encoder fewer patches while keeping the entire crop.
+        model_crop=cv2.copyMakeBorder(original_gray,12,12,12,12,cv2.BORDER_CONSTANT,value=255)
+        height_px,width_px=model_crop.shape
+        scale=min(1,640/width_px,128/height_px)
+        if scale<1:
+            size=(max(1,round(width_px*scale)),max(1,round(height_px*scale)))
+            model_crop=cv2.resize(model_crop,size,interpolation=cv2.INTER_AREA)
+        if cv2.imwrite(str(folder/model_file),model_crop):
+            model_crop_event={'page':number,'index':job['index'],'file':model_file}
+            if job['ovis']=='composite':
+                model_crop_event['id']=str(len(ovis_batch)+1)
+                ovis_batch.append((model_crop_event,model_crop))
+            else:
+                print('OVIS_CROP:'+json.dumps(model_crop_event),flush=True)
+        timings['ovisImagePrepareMs'] += (clock()-model_started)*1000
+        if len(ovis_batch)==3:
+            emit_ovis_batch()
 
     ink=cv2.threshold(gray,0,255,cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)[1]
 
@@ -103,6 +174,7 @@ for job in jobs:
         x,y,w,h=cv2.boundingRect(points);gray=gray[y:y+h,x:x+w]
 
     single=not any(word in job['label'].lower() for word in ['provider','facility','address','plan']) or 'NPI' in job['label']
+    timings['cropPrepareMs'] += (clock()-started)*1000
 
     variants=[]
 
@@ -110,16 +182,20 @@ for job in jobs:
 
         padded=cv2.copyMakeBorder(variant,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
 
+        variant_started=time.perf_counter()
+        started = clock()
         result,_=engine(padded,use_det=not single,use_cls=False)
+        timings['rapidCropInferenceMs'] += (clock()-started)*1000
+        timings['rapidCropCalls'] += 1
 
         readings=[(r[0],r[1]) if single else (r[1],r[2]) for r in result or []]
 
         variants.append({'text':unicodedata.normalize('NFKC',' '.join(r[0] for r in readings)),
 
-                         'confidence':min([float(r[1])*100 for r in readings],default=0)})
+                         'confidence':min([float(r[1])*100 for r in readings],default=0),
+                         **({'durationMs':(time.perf_counter()-variant_started)*1000} if job.get('ovis') else {})})
 
-    crop_file=f"zoom-{number}-{job['index']}.png"
-
+    started = clock()
     cv2.imwrite(str(folder/crop_file),cv2.copyMakeBorder(gray,20,20,20,20,cv2.BORDER_CONSTANT,value=255))
 
     reading={'page':number,'index':job['index'],**variants[1],'variants':variants,'cropFile':crop_file,'single':single,'blankEvidence':bool(blank_evidence)}
@@ -127,11 +203,18 @@ for job in jobs:
     small_file='small-'+crop_file
     padded_gray=cv2.copyMakeBorder(gray,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
     cv2.imwrite(str(folder/small_file),cv2.resize(padded_gray,None,fx=.5,fy=.5,interpolation=cv2.INTER_AREA))
+    timings['cropEncodeAndWriteMs'] += (clock()-started)*1000
     reading['smallCropFile']=small_file
     out.append(reading)
 
     print('FIELD_RESULT:'+json.dumps(reading),flush=True)
 
+emit_ovis_batch()
 pdf.close()
 
 pathlib.Path(sys.argv[3]).write_text(json.dumps(out),encoding='utf-8')
+if os.getenv('OCR_PROFILE') == '1':
+    if detail:
+        timings['rapidCropScriptWallMs'] = (time.perf_counter()-script_start)*1000
+        timings['rapidCropProcessCpuMs'] = (time.process_time()-cpu_start)*1000
+    print('OCR_CHILD_TIMING:'+json.dumps(timings), flush=True)

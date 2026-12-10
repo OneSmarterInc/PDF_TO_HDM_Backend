@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {classify,organize} from '../ocr/extract.mjs';
+import {classify,isClaimInstructionPage,organize} from '../ocr/extract.mjs';
+import {extractAccurate} from '../ocr/accuracy.mjs';
 import {verifyDocument} from '../ocr/auto-verify.mjs';
 
 test('recognizes a CMS claim instruction reverse without inventing claim fields',()=>{
@@ -10,6 +11,11 @@ test('recognizes a CMS claim instruction reverse without inventing claim fields'
  assert.equal(page.embeddedText,text);
  assert.equal(page.text,text);
  assert.equal(verifyDocument({pages:[page]}).issues.length,0);
+ assert.equal(isClaimInstructionPage(text),true);
+ const neuralReading={text:'Printed instructions',confidence:95,bbox:{x0:15,y0:20,x1:65,y1:30}};
+ assert.deepEqual(extractAccurate([],{},page),extractAccurate([neuralReading],{},page));
+ assert.equal(isClaimInstructionPage(''),false);
+ assert.equal(isClaimInstructionPage("PATIENT'S NAME (Last Name)\n"+text),false);
  const front=organize({text:"HEALTH INSURANCE CLAIM FORM\nPATIENT’S NAME (Last Name)\n"+text},{number:1,width:100,height:200});
  assert.equal(front.type,'Professional claim');
 });

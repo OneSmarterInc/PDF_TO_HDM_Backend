@@ -27,7 +27,10 @@ Excel generation uses project-installed ExcelJS and the same existing worksheet 
 - Terminate TLS at a maintained reverse proxy; the application binds to loopback by default; HOST=0.0.0.0 is used in the private container. Forward only through the trusted proxy and restrict host access. Example Nginx location: `proxy_pass http://127.0.0.1:4317; proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr; client_max_body_size 30m; proxy_read_timeout 130s;`. Set TRUST_PROXY=loopback only when the loopback proxy overwrites X-Forwarded-For with a single verified client IP. Otherwise leave it unset; forwarded client input is ignored.
 - Require verified database TLS for remote PostgreSQL connections. Do not disable certificate validation. Keep database ports private, use encrypted volumes/backups and restrict runtime filesystem access. Runtime credentials have no schema-changing privileges or audit update/delete privileges.
 - Documents stay available until the owner deletes them. Deletion removes document records and assets; account and audit history remain. Plan database storage growth before production. Backups have an independent retention policy. PostgreSQL deletion is not a claim of forensic secure erasure.
-- MAX_QUEUED_DOCUMENTS defaults to 3, bounded 1–100. Only one OCR document runs at a time to bound model memory. Up to three uploads may be received concurrently. A database advisory lease prevents two OCR servers sharing a database. Durable queued work resumes on restart. This release is a single-node portal, not a horizontally scaled worker cluster; load-test your expected workload before enlarging the queue or deploying widely.
+- `OCR_JOB_CONCURRENCY` sets the number of independently running OCR jobs (default 1, range 1–8). Jobs for users with fewer active jobs start first, ties rotate across users, and each user's PDFs start in arrival order. Free slots can serve the same user when nobody else is waiting. Jobs already running use their slot until completion or cancellation.
+- `MAX_QUEUED_DOCUMENTS` and `MAX_PENDING_DOCUMENTS_PER_USER` cap queued plus running documents (defaults 60 globally and 20 per user, range 1–100). The browser retries bulk submission when capacity is temporarily full. Accepted documents persist in PostgreSQL until processing can start or resume.
+- Run one coordinator per database. Its advisory lease protects durable recovery, and each parallel slot owns its Tesseract instance. With multiple slots, OpenCV helpers use one native thread. `OCR_NEURAL_THREADS` sets the ONNX thread count per process (range 1–4), with a parallel default derived from available CPUs and the number of OCR slots. `OCR_FIELD_PROCESSES` controls nested page verification (1 or 2). The default is 1 with multiple OCR slots and 2 with one slot. Benchmark single-document processing time and upload-to-ready time with simultaneous mixed PDFs on the target host before raising concurrency. A longer queue increases accepted backlog, while additional CPU and memory determine how many jobs can run without slowing one another.
+- For an isolated local comparison, build the app, stop the idle QA portal, and run `node scripts/test-parallel-ocr.cjs` from the repository root. The script uses only the local QA database guarded by `.env.qa`, compares one-worker extraction with two concurrent members submitting two PDFs each, checks result isolation, and cleans up the generated uploads and test access.
 - Configure service monitoring, `/healthz`, database backups, restore rehearsals, disk-space alerts and dependency patching. Keep logs and private credentials restricted. Audit history has no normal mutation endpoint; superusers still require operational controls and external archival for stronger tamper resistance.
 
 ## Verification commands
@@ -47,3 +50,32 @@ Local QA is not an external penetration test, compliance certification, public T
 ## Password policy update (2026-10-31)
 
 Personal passwords still accept 6–128 characters and reject common or username-derived values. First-login/reset password changes, Argon2id and session controls remain enforced. Review longer minimums, expiry and MFA before production rollout.
+## OvisOCR3 field verification
+
+Run OvisOCR3 on the same host or task network namespace as the OCR worker. A local llama.cpp server needs both the [OvisOCR3 GGUF weights and the matching vision projector](https://huggingface.co/michalland/OvisOCR3-GGUF). Start it with:
+
+```console
+llama-server --model OvisOCR3-Q8_0.gguf --mmproj mmproj-OvisOCR3-F16.gguf --alias ovisocr3 --host 127.0.0.1 --port 8085 --ctx-size 4096 --parallel 1 --cache-ram 0 --reasoning off --no-webui --cors-origins localhost
+```
+
+Set `OCR_OVIS_ORIGIN=http://127.0.0.1:8085` in the portal environment and restart the worker. The initial page OCR locates the structured fields. As each original image crop becomes available, the worker sends it to OvisOCR3 while RapidOCR and Tesseract continue the field close-ups. The worker waits for all three readings before comparing them. Disputed, invalid, or unavailable readings go to Needs review. The portal stores and displays each reading for review. Instructions, unstructured page text, and checkbox detection use their existing paths. Existing saved exact-PDF reviews are reused by the existing workflow. Use **Process a new copy** for a fresh comparison.
+
+OvisOCR3 receives each complete field crop scaled proportionally to fit within 640 × 128 pixels. Use `--cache-ram 0` to disable the server's RAM cache for previously processed prompts. The live model and slot-local inference state stay initialized. A local Ovis request has a 60-second deadline from dispatch. An expired or incomplete response still sends the field to Needs review.
+
+### API key alternative
+
+Set these in the server environment or the portal's private `.env`, then restart the portal:
+
+```dotenv
+OCR_AI_API_KEY=<bearer-token>
+OCR_AI_ENDPOINT=https://ocr-ai.company.example/v1/chat/completions
+OCR_AI_MODEL=<vision-model-id>
+```
+
+The endpoint must support [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) with base64 PNG image input, strict JSON schema output, and `max_completion_tokens`. Use an endpoint approved for claim field images within the company environment. The worker sends the crop image and its field label.
+
+A nonblank key selects the API as the third reader. A blank or unset key selects local OvisOCR3 when `OCR_OVIS_ORIGIN` is configured. With neither configured, the portal uses its existing RapidOCR and Tesseract workflow. An API error counts as an unavailable reading and flags the affected field for review. To switch back to the local reader, clear the key and restart with `OCR_OVIS_ORIGIN` set.
+
+With the model running, the isolated QA benchmark `node scripts/test-parallel-ocr.cjs --ovis` runs the synthetic digital and scanned claim fixtures with and without the model. Add `--ovis-only` to retest only the model-enabled path and write `tmp/ovis-ocr-overlap-timing.json`. The report includes the time OvisOCR3 spends reading alongside library OCR and the time the worker waits for the model after both libraries finish.
+
+`OCR_OVIS_MODE=single` preserves the default one-request-per-field behavior. The opt-in modes are `composite` (up to three bordered, numbered crops in one image) and `independent` (up to two independent requests in flight per OCR worker process). The previous `engine` name is an alias for `independent`. The worker shares its limit across concurrent documents. Requests wait before reading crop bytes and before their HTTP deadlines start. For the two-PDF comparison, start a fresh model server before each mode with `--parallel 2 --ctx-size 8192 --cont-batching --cache-ram 0` and run `node scripts/test-parallel-ocr.cjs --ovis --ovis-matrix --ovis-mode=<mode> --report=tmp/ovis-<mode>.json`. On Windows, set `OVIS_BENCH_SERVER_PID` to the model server process ID to include its working set in the sample.

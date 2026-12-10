@@ -97,7 +97,49 @@ export function chooseReading(label,first,second){
   if(b&&second.confidence>=96)return {value:b,status:'format-checked',reason:'Format checked; second reading unavailable'};
   return {value:'',status:'uncertain',reason:a||b?'Low-confidence reading':'Could not read a valid value'};
 }
-export function applyVerification(pages,readings){
+
+const pageEngineReadings = Symbol('pageEngineReadings');
+const optionalCloseupLabels = new Set(['Address', 'City', 'City / state', 'Payer / administrator address', 'Service description']);
+
+export function canSkipFieldCloseup(field) {
+  if (!optionalCloseupLabels.has(field.label) || field.status !== 'matched' || !field.value) return false;
+  const readings = field[pageEngineReadings] ?? field.sourceReadings;
+  return readings?.length === 2 && readings.every(reading =>
+    Number.isFinite(reading.confidence) && reading.confidence >= 90 &&
+    normalizeReading(field.label, reading.text) === field.value);
+}
+function applyThreeReaderComparison(field, reading, documentId, page, index, modelReaderName){
+  const model=reading?.ovis;
+  const sources=[
+    {reader:'RapidOCR',text:reading?.text,durationMs:reading?.variants?.reduce((total,value)=>total+(value.durationMs??0),0),
+      attempts:reading?.variants},
+    {reader:'Tesseract',...reading?.independent,attempts:reading?.independentAttempts},
+    {reader:modelReaderName,...model},
+  ].map(({text,state,error,durationMs,...source})=>({...source,text:typeof text==='string'?text:'',
+    state:state??(typeof text==='string'?'read':'unavailable'),durationMs:durationMs??null,
+    error:error??(typeof text!=='string'&&!state?'missing_reading':null)}));
+  const values=sources.map(source=>normalizeReading(field.label,source.text));
+  const comparable=values.map(value=>{
+    const match=/^(\d\d\/\d\d\/)(\d\d)$/.exec(value);
+    return match&&/^(?:Service date|Payment date|Creation date|Illness date|Signature date)/.test(field.label)
+      ? match[1]+'20'+match[2] : value.toUpperCase();
+  });
+  const unavailable=sources.some(source=>source.state!=='read');
+  const invalid=sources.some((source,index)=>source.text.trim()&&!values[index]);
+  const agreed=!unavailable&&!invalid&&comparable.every(value=>value===comparable[0]);
+  field.ocrComparison={documentId:documentId??null,page,fieldId:page+':'+index,fieldName:field.label,
+    bbox:field.bbox,readings:sources.map((source,index)=>({...source,normalizedValue:values[index],comparisonValue:comparable[index]})),
+    complete:!unavailable&&!invalid,agreed,needsReview:!agreed};
+  field.blankConfirmed=agreed&&!values[0];
+  field.ocrCorroborated=agreed&&Boolean(values[0]);
+  field.value=agreed?values[0]:'';
+  field.status=agreed?'matched':'uncertain';
+  field.reason=agreed?`RapidOCR, Tesseract and ${modelReaderName} agree`:unavailable
+    ? 'A reader could not provide a reading' : invalid
+      ? 'A reading could not be validated for this field' : `RapidOCR, Tesseract and ${modelReaderName} readings disagree`;
+}
+
+export function applyVerification(pages,readings,{compareOvis=false,documentId,modelReaderName='OvisOCR3'}={}){
   for(const r of readings){
     const page=pages.find(p=>p.number===r.page);
     const field=page?.fields[r.index];if(!field)continue;
@@ -142,6 +184,7 @@ export function applyVerification(pages,readings){
       if(candidate){field.value=candidate;field.status='matched';field.reason='Page and magnified field readings agree';}
     }
   }
+  const byPage=compareOvis?Map.groupBy(readings,reading=>reading.page):null;
   for(const page of pages){
     for(const field of page.fields.filter(f=>!f.value&&f.label==='Adjustment code')){
       const code=normalizeReading(field.label,field.rawValue);
@@ -150,10 +193,15 @@ export function applyVerification(pages,readings){
         field.value=code;field.status='matched';field.reason='Adjustment code also read in the statement glossary';
       }
     }
-    page.fields=page.fields.filter(f=>!(f.status==='uncertain'&&['Modifiers','ID qualifier','Emergency indicator','EPSDT / family plan'].includes(f.label)));
+    if(byPage){
+      const byIndex=new Map((byPage.get(page.number)||[]).map(reading=>[reading.index,reading]));
+      for(const [index,field] of page.fields.entries()) applyThreeReaderComparison(field,byIndex.get(index),documentId,page.number,index,modelReaderName);
+    }else{
+      page.fields=page.fields.filter(f=>!(f.status==='uncertain'&&['Modifiers','ID qualifier','Emergency indicator','EPSDT / family plan'].includes(f.label)));
+    }
     const names=['Service date from','Service date to','Place of service','Emergency indicator','CPT / HCPCS','Modifiers','Diagnosis pointer','Charge','Days / units','EPSDT / family plan','ID qualifier','Rendering provider ID'];
     for(const row of page.serviceLines||[]){row.values=names.map(label=>page.fields.find(f=>f.group===`Service ${row.line}`&&f.label===label)?.value||'');row.revenueCode=page.fields.find(f=>f.group===`Service ${row.line}`&&f.label==='Revenue code')?.value||'';row.description=page.fields.find(f=>f.group===`Service ${row.line}`&&f.label==='Service description')?.value||'';row.nonCovered=page.fields.find(f=>f.group===`Service ${row.line}`&&f.label==='Non-covered charges')?.value||'';}
-    if(page.type==='Professional claim'&&page.serviceLines.length===1){
+    if(!compareOvis&&page.type==='Professional claim'&&page.serviceLines.length===1){
       const total=page.fields.find(f=>f.label==='Total charge'&&f.value);
       const charge=page.fields.find(f=>f.group==='Service 1'&&f.label==='Charge');
       if(total&&charge&&!charge.value&&normalizeReading('Charge',charge.rawValue)===total.value&&charge.confidence>=80){charge.value=total.value;charge.status='consistent';charge.reason='Printed line amount agrees with the claim total';page.serviceLines[0].values[7]=charge.value;}
@@ -186,10 +234,10 @@ function templateTransform(tokens,page){
   return ([x0,y0,x1,y1])=>[x0*sx+dx,y0*sy+dy,x1*sx+dx,y1*sy+dy];
 }
 
-export function extractAccurate(neural,tesseract,page){
+export function extractAccurate(neural,tesseract,page,selectReading=chooseReading){
   neural=neural.filter(t=>!isSideText(t,page));
   const secondary=getLines(tesseract.blocks).flatMap(l=>l.words||[]).filter(t=>!isSideText(t,page));
-  if(page.type==='Professional claim'&&formVersion(page)==='08/05')return extractLegacy(neural,secondary,page,{readRegion,chooseReading,normalizeReading});
+  if(page.type==='Professional claim'&&formVersion(page)==='08/05')return extractLegacy(neural,secondary,page,{readRegion,chooseReading:selectReading,normalizeReading});
   const transform=templateTransform(neural,page);
   const fields=[],serviceLines=[],warnings=[],checkboxRequests=[];
   if(!transform){return {fields,serviceLines,warnings:['This form layout could not be aligned reliably. Use the original page; no guessed fields were exported.']};}
@@ -259,8 +307,8 @@ export function extractAccurate(neural,tesseract,page){
   function extract(group,label,originalBox){
     const box=transform(originalBox);const a=readRegion(neural,box,page.width,page.height),b=readRegion(secondary,box,page.width,page.height);
     if(!a.text.trim()&&!b.text.trim()&&!['Release of information','Assignment of benefits'].includes(label))return null;
-    const chosen=chooseReading(label,a,b);
-    const f={group,label,...chosen,confidence:Math.round(Math.max(a.confidence,b.confidence)),rawValue:a.text,originalValue:a.text,alternatives:[a.text,b.text],bbox:{x0:box[0]*page.width,y0:box[1]*page.height,x1:box[2]*page.width,y1:box[3]*page.height}};
+    const chosen=selectReading(label,a,b);
+    const f={group,label,...chosen,[pageEngineReadings]:[a,b],confidence:Math.round(Math.max(a.confidence,b.confidence)),rawValue:a.text,originalValue:a.text,alternatives:[a.text,b.text],bbox:{x0:box[0]*page.width,y0:box[1]*page.height,x1:box[2]*page.width,y1:box[3]*page.height}};
     fields.push(f);return f;
   }
   for(const [group,label,box] of regions)extract(group,label,box);

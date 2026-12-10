@@ -1,0 +1,213 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {applyVerification} from '../ocr/accuracy.mjs';
+import {verifyDocument} from '../ocr/auto-verify.mjs';
+import {createOvisReader,createConfiguredCropReader,createInferenceLimiter,ovisMode} from '../ocr/ovis-ocr.mjs';
+
+function compare(label, rapid, tesseract, ovis, {crop=true, group='Claim', modelReaderName}={}){
+  const field={label,group,value:rapid,status:'matched',alternatives:[],confidence:99,rawValue:rapid};
+  const page={number:1,type:'Professional claim',fields:[field],serviceLines:[{line:1}],warnings:[]};
+  const reading={page:1,index:0,text:rapid,confidence:99,independent:{text:tesseract,confidence:99},ovis};
+  applyVerification([page],crop?[reading]:[],{compareOvis:true,modelReaderName});
+  verifyDocument({pages:[page]});
+  return {field,page};
+}
+const read=text=>({state:'read',text});
+
+test('three readings agree after field normalization and keep ID zeros',()=>{
+  const {field}=compare('Insured ID','00123','00123',read('00123'));
+  assert.equal(field.value,'00123');
+  assert.equal(field.ocrCorroborated,true);
+  assert.equal(field.ocrComparison.fieldId,'1:0');
+  assert.ok(field.ocrComparison.readings.every(reading=>reading.normalizedValue==='00123'));
+  assert.equal(field.verification.status,'passed');
+  assert.equal(compare('Service date from','01/02/26','01/02/2026',read('01022026')).field.ocrComparison.agreed,true);
+});
+
+test('each possible dissenting reader and a mixed blank trigger review',()=>{
+  for(const texts of [['00123','00123','00128'],['00123','00128','00123'],['00128','00123','00123'],['00123','','00123']]){
+    const {field}=compare('Insured ID',texts[0],texts[1],read(texts[2]));
+    assert.equal(field.value,'');
+    assert.equal(field.ocrComparison.agreed,false);
+    assert.deepEqual(field.ocrComparison.readings.map(reading=>reading.text),texts);
+    assert.equal(field.verification.status,'attention');
+  }
+});
+
+test('blank optional fields, required blanks, and unavailable readers stay distinguishable',()=>{
+  assert.equal(compare('Modifiers','','',read('')).field.blankConfirmed,true);
+  assert.equal(compare('Insured ID','','',read('')).field.verification.status,'attention');
+  for(const model of [{state:'unavailable'},{state:'unreadable'}]){
+    const {field,page}=compare('Modifiers','25','25',model);
+    assert.equal(page.fields.length,1);
+    assert.equal(field.ocrComparison.readings[2].state,model.state);
+    assert.equal(field.verification.status,'attention');
+  }
+  assert.equal(compare('Modifiers','25','25',read('25'),{crop:false}).field.verification.status,'attention');
+  assert.equal(compare('Modifiers','invalid','invalid',read('invalid')).field.blankConfirmed,false);
+});
+
+test('a disputed service charge stays withheld from the service line',()=>{
+  const {field,page}=compare('Charge','25.00','25.00',read('26.00'),{group:'Service 1'});
+  assert.equal(field.value,'');
+  assert.equal(page.serviceLines[0].values[7],'');
+});
+
+test('Ovis sends only a local image request and handles blank, truncation, and failure',async t=>{
+  assert.throws(()=>createOvisReader('https://example.com'),/loopback/);
+  const crop=new URL('./fixtures/legacy-A-preview.png',import.meta.url);
+  const signal=new AbortController().signal;
+  let response;
+  const fetch=t.mock.method(globalThis,'fetch',async (url,options)=>{
+    assert.equal(url.href,'http://127.0.0.1:8085/v1/chat/completions');
+    assert.equal(options.redirect,'error');
+    const body=JSON.parse(options.body);
+    assert.equal(body.model,'ovisocr3');
+    assert.match(body.messages[0].content[0].text,/preserving letters, digits, punctuation and leading zeros/);
+    assert.match(body.messages[0].content[1].image_url.url,/^data:image\/png;base64,/);
+    assert.equal(body.messages[0].content[2].text,'Field: Insured ID');
+    return response;
+  });
+  const reader=createOvisReader('http://127.0.0.1:8085');
+  const answer=(content,finish_reason='stop')=>({ok:true,json:async()=>({choices:[{message:{content},finish_reason}]})});
+  response=answer('{"value":"00123"}');
+  const valid=await reader(crop,'Insured ID',signal);
+  assert.equal(valid.text,'00123');
+  assert.equal(valid.state,'read');
+  assert.equal(valid.rawOutput,'{"value":"00123"}');
+  assert.ok(valid.requestId&&valid.durationMs>0);
+  response=answer('{"value":""}');
+  assert.equal((await reader(crop,'Insured ID',signal)).text,'');
+  response=answer('{"value":"00123"}','length');
+  assert.equal((await reader(crop,'Insured ID',signal)).error,'truncated');
+  const cancel=t.mock.fn(async()=>{});
+  response={ok:false,status:503,body:{cancel}};
+  assert.equal((await reader(crop,'Insured ID',signal)).error,'http_503');
+  assert.equal(cancel.mock.callCount(),1);
+  await assert.rejects(reader(crop,'Insured ID',AbortSignal.abort()),{name:'AbortError'});
+  assert.equal(fetch.mock.callCount(),4);
+});
+
+test('inference limits are shared and a cancelled waiter frees queue capacity',async()=>{
+  const limit=createInferenceLimiter(1,1);
+  const signal=new AbortController().signal;
+  const {promise,resolve}=Promise.withResolvers();
+  const active=limit(signal,()=>promise);
+  const cancelled=new AbortController();
+  const waiting=limit(cancelled.signal,()=>assert.fail('Cancelled crop was dispatched'));
+  await assert.rejects(limit(signal,()=>assert.fail('Overflow crop was dispatched')), /queue capacity/);
+  cancelled.abort();
+  await assert.rejects(waiting,{name:'AbortError'});
+  const next=limit(signal,()=>42);
+  resolve();
+  await active;
+  assert.equal(await next,42);
+});
+
+test('a queued model read gets a fresh deadline and a timed-out request releases its lane',async t=>{
+  const limit=createInferenceLimiter(1,1);
+  const signal=new AbortController().signal;
+  const crop=new URL('./fixtures/legacy-A-preview.png',import.meta.url);
+  const reader=createOvisReader('http://127.0.0.1:8085',{limit,timeoutMs:30});
+  const {promise,resolve}=Promise.withResolvers();
+  let call=0;
+  t.mock.method(globalThis,'fetch',async (_url, options)=>{
+    if (++call===1) {
+      await promise;
+      options.signal.throwIfAborted();
+    }
+    assert.equal(options.signal.aborted,false);
+    return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'{"value":"00123"}'}}]}));
+  });
+  const reports=[];
+  const first=reader(crop,'Insured ID',signal,event=>reports.push(event));
+  const second=reader(crop,'Insured ID',signal,event=>reports.push(event));
+  await new Promise(wait=>setTimeout(wait,80));
+  resolve();
+  assert.equal((await first).error,'timeout');
+  assert.equal((await second).text,'00123');
+  assert.deepEqual(reports.map(event=>event.timedOut),[true,false]);
+  assert.ok(reports[1].queueMs>30);
+});
+
+test('composite readings are matched by ID and reject missing, extra or duplicate rows',async t=>{
+  const crop=new URL('./fixtures/legacy-A-preview.png',import.meta.url);
+  const fields=[{id:'1',field:'Insured ID'},{id:'2',field:'Tax ID'}];
+  const signal=new AbortController().signal;
+  let raw='{"2":"012345678","1":"00123"}';
+  t.mock.method(globalThis,'fetch',async (_url,options)=>{
+    const body=JSON.parse(options.body);
+    assert.deepEqual(body.response_format.json_schema.schema.required,['1','2']);
+    assert.deepEqual(JSON.parse(body.messages[0].content[2].text),fields);
+    return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:raw}}]})};
+  });
+  const reader=createOvisReader('http://127.0.0.1:8085');
+  const matched=await reader.composite(crop,fields,signal);
+  assert.equal(matched['1'].text,'00123');
+  assert.equal(matched['2'].text,'012345678');
+  assert.equal(matched['1'].requestId,matched['2'].requestId);
+  for(const invalid of ['{"1":"00123"}','{"1":"00123","2":"012345678","3":""}','{"1":"","1":"00123","2":"012345678"}']){
+    raw=invalid;
+    const results=await reader.composite(crop,fields,signal);
+    assert.ok(Object.values(results).every(result=>result.error==='invalid_field_mapping'));
+  }
+});
+
+test('single is the default and batching must be selected explicitly',()=>{
+  assert.equal(ovisMode(),'single');
+  assert.equal(ovisMode('engine'),'independent');
+  assert.equal(ovisMode('independent'),'independent');
+  assert.equal(ovisMode('composite'),'composite');
+  assert.throws(()=>ovisMode('unknown'),/OCR_OVIS_MODE/);
+});
+
+test('configured API takes precedence and only authenticates the configured HTTPS endpoint',async t=>{
+  const crop=new URL('./fixtures/legacy-A-preview.png',import.meta.url);
+  const signal=new AbortController().signal;
+  const env={OCR_OVIS_ORIGIN:'http://127.0.0.1:8085',OCR_AI_ENDPOINT:'https://ocr.example.test/v1/chat/completions',
+    OCR_AI_MODEL:'vision-reader',OCR_AI_API_KEY:'fake-token'};
+  const reports=[];
+  const fetch=t.mock.method(globalThis,'fetch',async()=>({
+    ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:'{"value":"00123"}'}}]}),
+  }));
+  const provider=createConfiguredCropReader(env,{reportRequest:event=>reports.push(event)});
+  const result=await provider(crop,'Insured ID',signal);
+  const [endpoint,options]=fetch.mock.calls[0].arguments;
+  assert.equal(endpoint.href,env.OCR_AI_ENDPOINT);
+  assert.equal(options.headers.authorization,'Bearer fake-token');
+  assert.equal(options.redirect,'error');
+  const body=JSON.parse(options.body);
+  assert.equal(body.model,env.OCR_AI_MODEL);
+  assert.equal(body.max_completion_tokens,192);
+  assert.equal(body.response_format.json_schema.strict,true);
+  assert.match(body.messages[0].content[1].image_url.url,/^data:image\/png;base64,/);
+  assert.equal(reports.length,1);
+  assert.equal(result.text,'00123');
+  const {field}=compare('Insured ID','00123','00123',result,{modelReaderName:provider.readerName});
+  assert.equal(field.ocrComparison.readings[2].reader,'API model (vision-reader)');
+  assert.equal(field.verification.status,'passed');
+
+  fetch.mock.mockImplementationOnce(async()=>({ok:false,status:429}));
+  const unavailable=await provider(crop,'Insured ID',signal);
+  assert.equal(unavailable.error,'http_429');
+  assert.equal(compare('Insured ID','00123','00123',unavailable,{modelReaderName:provider.readerName}).field.verification.status,'attention');
+  assert.equal(fetch.mock.callCount(),2);
+
+  const local=createConfiguredCropReader({...env,OCR_AI_API_KEY:' '});
+  assert.equal(local.readerName,'OvisOCR3');
+  await local(crop,'Insured ID',signal);
+  const [localEndpoint,localOptions]=fetch.mock.calls[2].arguments;
+  assert.equal(localEndpoint.href,'http://127.0.0.1:8085/v1/chat/completions');
+  assert.equal(localOptions.headers.authorization,undefined);
+  assert.equal(JSON.parse(localOptions.body).model,'ovisocr3');
+});
+
+test('incomplete API configuration fails explicitly and an unconfigured reader stays optional',()=>{
+  assert.equal(createConfiguredCropReader({}),null);
+  assert.throws(()=>createConfiguredCropReader({OCR_AI_API_KEY:'fake-token'}),/OCR_AI_MODEL/);
+  for (const endpoint of [undefined,'fake-token','http://ocr.example.test/v1/chat/completions',
+    'https://user:secret@ocr.example.test/v1/chat/completions','https://ocr.example.test/v1/chat/completions?key=secret']){
+    assert.throws(()=>createConfiguredCropReader({OCR_AI_API_KEY:'fake-token',OCR_AI_MODEL:'vision',OCR_AI_ENDPOINT:endpoint}),
+      {message:'OCR_AI_ENDPOINT must be an HTTPS chat completions URL without credentials, query or fragment'});
+  }
+});

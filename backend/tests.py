@@ -1,6 +1,7 @@
 """Contract tests for the Django boundary, without touching a live database."""
 import json
 import uuid
+from datetime import datetime, timezone
 from contextlib import nullcontext
 from unittest.mock import patch
 from django.test import SimpleTestCase, RequestFactory
@@ -92,10 +93,72 @@ class DocumentContracts(SimpleTestCase):
             with self.assertRaises(security.ApiError) as error:
                 documents.documents(self.factory.get('/api/documents/x'),{'id':uuid.uuid4()},str(uuid.uuid4()))
             self.assertEqual(error.exception.status,404);call.assert_not_called()
+
+    def test_batch_lookup_is_scoped_to_the_owner(self):
+        batch_id, owner_id = uuid.uuid4(), uuid.uuid4()
+        request = self.factory.get('/api/documents', {'batch': str(batch_id)})
+        with patch.object(documents, 'query', return_value=[]) as query:
+            response = documents.documents(request, {'id': owner_id})
+        self.assertEqual(json.loads(response.content), {'rows': []})
+        sql, params = query.call_args.args
+        self.assertIn('owner_id=%s AND batch_id=%s', sql)
+        self.assertEqual(params, [owner_id, batch_id])
+
+    def test_batch_cancel_does_not_delete_a_completed_document(self):
+        job_id, owner_id = uuid.uuid4(), uuid.uuid4()
+        request = self.factory.delete(f'/api/documents/{job_id}?pending=1')
+        with (
+            patch.object(documents.transaction, 'atomic', side_effect=nullcontext),
+            patch.object(documents, 'one', side_effect=[None, {'exists': 1}]) as one,
+            patch.object(documents.worker, 'call') as worker_call,
+        ):
+            with self.assertRaises(security.ApiError) as error:
+                documents.documents(request, {'id': owner_id}, str(job_id))
+        self.assertEqual(error.exception.status, 409)
+        self.assertIn("status IN ('queued','processing')", one.call_args_list[0].args[0])
+        worker_call.assert_not_called()
+
+    def test_batch_retry_preserves_the_document_id_when_worker_is_down(self):
+        job_id, owner_id = uuid.uuid4(), uuid.uuid4()
+        request = self.factory.post(f'/api/documents/{job_id}/retry')
+        database_rows = [{'name': 'claim.pdf', 'status': 'error'}, {'count': 0, 'owner_count': 0}, {'id': job_id}]
+        with (
+            patch.object(documents.transaction, 'atomic', side_effect=nullcontext),
+            patch.object(documents, 'one', side_effect=database_rows) as one,
+            patch.object(documents, 'query'),
+            patch.object(documents, 'audit'),
+            patch.object(documents.worker, 'call', side_effect=security.ApiError(503, 'Offline')),
+        ):
+            response = documents.documents(request, {'id': owner_id}, f'{job_id}/retry')
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(json.loads(response.content), {'id': str(job_id)})
+        self.assertIn("status='error'", one.call_args.args[0])
+        self.assertEqual(one.call_args.args[1][1:], [job_id, owner_id])
+
+    def test_owner_limit_preserves_capacity_for_other_members(self):
+        owner_id = uuid.uuid4()
+        with patch.dict(documents.os.environ, {'MAX_QUEUED_DOCUMENTS': '10', 'MAX_PENDING_DOCUMENTS_PER_USER': '2'}), patch.object(
+            documents, 'one', return_value={'count': 2, 'owner_count': 2},
+        ) as count:
+            with self.assertRaises(security.ApiError) as error:
+                documents.ensure_queue_space(owner_id)
+        self.assertEqual(error.exception.status, 429)
+        self.assertIn('Your pending uploads', error.exception.message)
+        self.assertEqual(count.call_args.args[1], [owner_id])
+
     def test_database_result_overrides_stale_json_status_and_version(self):
         row={'id':uuid.uuid4(),'name':'claim.pdf','sha256':'a'*64,'status':'complete','version':4,'result':json.dumps({'status':'queued','version':0,'pages':[]})}
         result=documents.document(row)
         self.assertEqual(result['status'],'complete');self.assertEqual(result['version'],4)
+
+    def test_document_timestamp_can_be_forwarded_to_worker_as_json(self):
+        row = {
+            'id': uuid.uuid4(), 'name': 'claim.pdf', 'sha256': 'a' * 64,
+            'status': 'complete', 'version': 4, 'result': {'pages': []},
+            'created_at': datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc),
+        }
+        document = json.loads(json.dumps(documents.document(row)))
+        self.assertEqual(document['created_at'], '2026-01-02T03:04:05.678Z')
     def test_invalid_upload_never_reaches_database(self):
         request=self.factory.post('/api/documents',b'not a pdf',content_type='application/pdf')
         with patch.object(documents,'query') as query:

@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeReading,chooseReading,validNpi,applyVerification,extractAccurate} from '../ocr/accuracy.mjs';
+import {normalizeReading,chooseReading,validNpi,applyVerification,extractAccurate,canSkipFieldCloseup} from '../ocr/accuracy.mjs';
+test('selective close-ups require two strong agreeing readings and an eligible label',()=>{
+ const reading={text:'DENVER',confidence:97};
+ const candidate={label:'City',value:'DENVER',status:'matched',sourceReadings:[reading,reading]};
+ assert.equal(canSkipFieldCloseup(candidate),true);
+ for(const label of ['Patient name','Insured ID','Date of birth','CPT / HCPCS','Charge','State','ZIP code','Release of information']){
+  assert.equal(canSkipFieldCloseup({...candidate,label}),false,label);
+ }
+ assert.equal(canSkipFieldCloseup({...candidate,sourceReadings:[reading,{...reading,confidence:89}]}),false);
+ assert.equal(canSkipFieldCloseup({...candidate,sourceReadings:[reading,{...reading,text:'DEN VER'}]}),false);
+ assert.equal(canSkipFieldCloseup({...candidate,sourceReadings:[reading]}),false);
+ assert.equal(canSkipFieldCloseup({...candidate,status:'uncertain'}),false);
+ assert.equal(canSkipFieldCloseup({...candidate,value:''}),false);
+});
 test('hospital state and payer cells recover only from matching close-ups',()=>{
  const read=(label, neural, independent, extra={})=>{
   const field={label,value:'',alternatives:['','']};

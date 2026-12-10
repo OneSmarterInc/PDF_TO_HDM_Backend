@@ -11,7 +11,8 @@ export function verifyDocument(doc){
   if(!supported.has(p.type)||!fields.length)issue(null,'unsupported','This page has no supported structured extraction to verify.');
   fields.forEach((f,i)=>{
    const messages=[];const fail=(code,text)=>{messages.push(text);issue(i,code,text);};checked++;
-   if(!f.value&&!f.reviewed&&!f.blankConfirmed)fail('unreadable','No reliable value was extracted.');
+   if(f.ocrComparison?.agreed===false&&!f.reviewed)fail('ocr_comparison',f.reason);
+   else if(!f.value&&!f.reviewed&&!f.blankConfirmed)fail('unreadable','No reliable value was extracted.');
    if(f.value&&strict.test(f.label)&&!normalizeReading(f.label,f.value))fail('format','Value does not match the expected format or checksum.');
    if(f.kind==='checkbox'){
     const options=f.options||[],selected=options.filter(o=>o.state==='selected');
