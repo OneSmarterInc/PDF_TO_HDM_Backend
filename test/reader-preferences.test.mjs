@@ -45,7 +45,7 @@ test('keys are verified before encrypted storage, isolated by user and provider,
  assert.equal(await options.readerFor('one',local),local);
  rows.set('one',saved);
  accepted=false;
- assert.equal(await options.update('one',{enabled:true,apiKey:'bad',provider:'gemini'}),null);
+ await assert.rejects(options.update('one',{enabled:true,apiKey:'bad',provider:'gemini'}),{code:'invalid_key'});
  assert.equal(rows.get('one'),saved);
  await options.update('one',{enabled:false});
  assert.equal(await options.readerFor('one',local),local);
@@ -65,4 +65,16 @@ for (const id of ['openai','claude','gemini']) test(id+' crop responses preserve
  assert.equal((await read(crop,'Insured ID',signal)).text,'00123');
  raw='{"wrong":"00123"}';
  assert.equal((await read(crop,'Insured ID',signal)).state,'unreadable');
+});
+
+for (const [status,payload,code] of [
+ [400,{error:{message:'API key not valid. secret-must-not-appear',details:[{reason:'API_KEY_INVALID'}]}},'invalid_key'],
+ [403,{error:{message:'secret-must-not-appear'}},'permission'],
+ [404,{},'model'],[429,{},'quota'],[503,{},'provider_unavailable'],
+]) test('connection failure '+status+' provides safe actionable feedback',async()=>{
+ let failure;
+ assert.equal(await verifyProviderKey(providerConfig('gemini'),'secret-must-not-appear',async()=>Response.json(payload,{status}),error=>{failure=error;}),false);
+ assert.equal(failure.code,code);
+ assert.ok(failure.message.includes('HTTP '+status));
+ assert.ok(!failure.message.includes('secret-must-not-appear'));
 });

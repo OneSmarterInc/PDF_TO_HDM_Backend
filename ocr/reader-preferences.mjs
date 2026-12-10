@@ -51,7 +51,8 @@ export function createReaderPreferences(pool, env, localOrigin, readerOptions = 
         const provider = providerConfig(providerId || row?.provider,env);
         const key = apiKey || (provider?.id === row?.provider ? decrypt(userId,row) : null);
         if (!available || !provider || !key) return null;
-        if (!await verifyProviderKey(provider,key,readerOptions.fetchImpl)) return null;
+        let failure;
+        if (!await verifyProviderKey(provider,key,readerOptions.fetchImpl,error=>{failure=error;})) throw failure;
         const encryptedKey = encrypt(userId,key,provider);
         await pool.query(`INSERT INTO user_ocr_preferences (user_id,enabled,encrypted_key,provider) VALUES ($1,$2,$3,$4)
           ON CONFLICT (user_id) DO UPDATE SET enabled=EXCLUDED.enabled,encrypted_key=EXCLUDED.encrypted_key,provider=EXCLUDED.provider`,

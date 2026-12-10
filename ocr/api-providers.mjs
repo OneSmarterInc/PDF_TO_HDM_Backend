@@ -42,12 +42,47 @@ export function providerTransport(provider, apiKey, fetchImpl = fetch) {
 export function providerReader(provider, apiKey, options = {}) {
   return createExternalCropReader(provider, apiKey, {...options,fetchImpl:providerTransport(provider,apiKey,options.fetchImpl)});
 }
-export async function verifyProviderKey(provider, apiKey, fetchImpl) {
+export class ProviderConnectionError extends Error {
+  constructor(message,code) {super(message);this.code=code;}
+}
+function connectionFailure(provider,status,payload) {
+  const name={openai:'OpenAI',claude:'Claude',gemini:'Gemini'}[provider.id];
+  const detail=JSON.stringify(payload?.error||{});
+  let code='provider_request', advice='The provider rejected the connection request. Ask your administrator to check the configured model.';
+  if(status===401 || /API_KEY_INVALID|API key not valid|invalid_api_key|invalid x-api-key/i.test(detail)) {
+    code='invalid_key';advice='The API key was rejected. Check that you selected the correct provider and copied the complete key.';
+  } else if(status===429) {
+    code='quota';advice='The API quota or rate limit was exceeded. Check your project quota and billing, then retry.';
+  } else if(status===402 || /insufficient_quota|credit balance|billing|FAILED_PRECONDITION/i.test(detail)) {
+    code='billing';advice='This account cannot run the connection check. Check billing, API eligibility and available credits.';
+  } else if(status===403) {
+    code='permission';advice='Access was denied. Check API-key restrictions, project permissions and whether the key is blocked.';
+  } else if(status===404) {
+    code='model';advice='The configured model is unavailable for this API key. Ask your administrator to check the model configuration.';
+  } else if(status>=500) {
+    code='provider_unavailable';advice='The provider is temporarily unavailable. Try again shortly.';
+  }
+  return new ProviderConnectionError(`${name} (HTTP ${status}): ${advice}`,code);
+}
+export async function verifyProviderKey(provider, apiKey, fetchImpl, onFailure) {
+  const deadline=AbortSignal.timeout(15000);
   try {
-    const response = await providerTransport(provider,apiKey,fetchImpl)(provider.endpoint, {method:'POST',signal:AbortSignal.timeout(15000),
+    const response = await providerTransport(provider,apiKey,fetchImpl)(provider.endpoint, {method:'POST',signal:deadline,
       body:JSON.stringify({model:provider.model,messages:[{role:'user',content:[{type:'text',text:'Reply OK.'}]}],max_completion_tokens:32})});
-    if (!response.ok) {await response.body?.cancel(); return false;}
+    if (!response.ok) {
+      const payload=await response.json().catch(()=>null);
+      throw connectionFailure(provider,response.status,payload);
+    }
     const result = await response.json();
-    return result.choices?.[0]?.finish_reason === 'stop' && Boolean(result.choices[0].message?.content);
-  } catch {return false;}
+    if(result.choices?.[0]?.finish_reason !== 'stop' || !result.choices[0].message?.content) {
+      throw new ProviderConnectionError('The provider accepted the request but did not complete the test response. Please retry.','incomplete_response');
+    }
+    return true;
+  } catch(error) {
+    const failure=error instanceof ProviderConnectionError ? error : new ProviderConnectionError(
+      deadline.aborted ? 'The provider connection timed out. Please retry.' : 'The server could not complete the provider request. Check outbound network access and retry.',
+      deadline.aborted?'timeout':'network');
+    onFailure?.(failure);
+    return false;
+  }
 }

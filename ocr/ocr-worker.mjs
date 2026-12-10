@@ -39,6 +39,7 @@ import {serialConsumer,streamFieldPages} from './pipeline.mjs';
 import {verifyDocument} from './auto-verify.mjs';
 import {createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisReady} from './ovis-ocr.mjs';
 import {nextDocument} from './scheduling.mjs';
+import {ProviderConnectionError} from './api-providers.mjs';
 import {createReaderPreferences} from './reader-preferences.mjs';
 
 
@@ -693,7 +694,12 @@ const server=http.createServer(async(req,res)=>{
   if (req.method === 'GET') return json(res,200,await readerPreferences.get(userId));
   if (req.method === 'DELETE') return json(res,200,await readerPreferences.remove(userId));
   if (req.method === 'PATCH') {
-   const settings = await readerPreferences.update(userId, await body(req));
+   let settings;
+   try {settings = await readerPreferences.update(userId, await body(req));}
+   catch(error) {
+    if(error instanceof ProviderConnectionError)return json(res,409,{error:error.message,code:error.code});
+    throw error;
+   }
    return settings ? json(res,200,settings) : json(res,409,{error:'Could not connect. Check the provider, API key, model access and account credits, then retry.'});
   }
  }
