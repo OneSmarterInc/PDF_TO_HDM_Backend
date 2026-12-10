@@ -41,6 +41,7 @@ import {createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisRea
 import {nextDocument} from './scheduling.mjs';
 import {ProviderConnectionError} from './api-providers.mjs';
 import {createReaderPreferences} from './reader-preferences.mjs';
+import {traceStage,processingFailure} from './failure-diagnostics.mjs';
 
 
 
@@ -167,7 +168,8 @@ async function processDocument(slot, job, profile) {
       return pending.finally(() => record(profile, category + 'InferenceMs', started));
     }
 
-    const runJob=(file,args,options)=>run(file,args,{env:pythonEnv,...options,signal});
+    let failureStage='setup';
+    const runJob=(file,args,options)=>traceStage(failureStage,()=>run(file,args,{env:pythonEnv,...options,signal}),options.timeout);
 
     const began=Date.now();job.timings={};let checkpoint=began;
 
@@ -181,10 +183,12 @@ async function processDocument(slot, job, profile) {
       }
       record(profile, 'claimWriteMs', step);
       if (profile) profile.processingAtMs = Date.now();
+      failureStage='preferences';
       const readWithModel = await readerPreferences.readerFor(job.ownerId, defaultModelReader);
       const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
       signal.throwIfAborted();
       job.status = 'processing'; job.message = 'Rendering PDF pages…';
+      failureStage='render';
 
       step = now();
       const rendered = await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:120000,windowsHide:true,maxBuffer:1024*1024});
@@ -216,6 +220,7 @@ async function processDocument(slot, job, profile) {
       job.total = pages.length;
 
       job.message='Reading pages with both OCR engines…';
+      failureStage='page_ocr';
 
       // Instruction pages already display the embedded text and have no claim
       // fields. Tesseract still supplies their existing OCR diagnostics.
@@ -245,7 +250,7 @@ async function processDocument(slot, job, profile) {
         profile.tesseractWarm = !!slot.worker;
         profile.tesseractInitMs = 0;
       }
-      let tesseractTask=(async()=>{
+      let tesseractTask=traceStage('page_ocr',async()=>{
 
       if (!slot.worker) {
         const initStarted = now();
@@ -280,7 +285,7 @@ async function processDocument(slot, job, profile) {
 
       return results;
 
-      })();
+      });
 
       if (profile) tesseractTask = tesseractTask.finally(() => {profile.tesseractPageEndMs = now() - ocrStarted;});
       let pageReadings;
@@ -347,6 +352,7 @@ async function processDocument(slot, job, profile) {
       if(pending.length){
 
         job.message='Zooming in and checking each field against two close-up readings…';
+        failureStage='field_ocr';
 
         job.verified=0;job.verifyTotal=pending.length;
 
@@ -357,7 +363,7 @@ async function processDocument(slot, job, profile) {
         const cropKey=({page,index})=>page+':'+index;
         const profileRequest=profile ? request=>ovisRequests.push(request) : undefined;
         const cropLabel=crop=>job.pages.find(page=>page.number===crop.page).fields[crop.index].label;
-        const readOne=crop=>readWithModel(path.join(job.dir,crop.file),cropLabel(crop),signal,profileRequest);
+        const readOne=crop=>traceStage('model',()=>readWithModel(path.join(job.dir,crop.file),cropLabel(crop),signal,profileRequest));
         const saveModelReading=(crop,result)=>{
           ovisReadings.set(cropKey(crop),result);
           ovisCompleted++;
@@ -370,7 +376,7 @@ async function processDocument(slot, job, profile) {
             return;
           }
           const keys=task.crops.map(crop=>({id:crop.id,field:cropLabel(crop)}));
-          const results=await readWithModel.composite(path.join(job.dir,task.file),keys,signal,profileRequest);
+          const results=await traceStage('model',()=>readWithModel.composite(path.join(job.dir,task.file),keys,signal,profileRequest));
           for(const crop of task.crops){
             const attempted=results[crop.id];
             if(attempted.state==='read'||attempted.error==='unreadable') saveModelReading(crop,attempted);
@@ -459,7 +465,7 @@ async function processDocument(slot, job, profile) {
                 } catch (error) { streamError = error; }
               }
             });
-            const cropResult = await verification;
+            const cropResult = await traceStage('field_ocr',()=>verification,Math.max(120000,fields.length*5000));
             record(profile, 'rapidCropProcessMs', cropProcessStarted);
             childTimings(profile, cropResult.stdout);
             if (streamError) throw streamError;
@@ -530,6 +536,7 @@ async function processDocument(slot, job, profile) {
       if(checkRequests.length){
 
         job.message='Checking crosses and blank checkbox interiors…';
+        failureStage='checkboxes';
 
         const input=path.join(job.dir,'checkbox-input.json'),output=path.join(job.dir,'checkbox-output.json');
 
@@ -545,6 +552,7 @@ async function processDocument(slot, job, profile) {
       timed('checkboxMs');job.timings.totalMs=Date.now()-began;
 
       step = now();
+      failureStage='validation';
       signal.throwIfAborted();job.message='Running automatic verification…';verifyDocument(job);job.status = 'complete'; job.message='All pages processed';
       record(profile, 'finalValidationMs', step);
 
@@ -557,9 +565,9 @@ async function processDocument(slot, job, profile) {
 
       job.status='error';
 
-      job.message = /password|encrypt/i.test(e.message) ? 'This PDF is password protected. Upload an unlocked copy.' : /30 pages/.test(e.message) ? 'Please upload a PDF with 30 pages or fewer.' : 'Could not read this PDF. Check that it opens correctly. Contact your administrator if the problem persists.';
-
-      console.error('Document processing failed:',job.id,e.code||e.name);
+      const failure=processingFailure(e,{documentId:job.id,stage:failureStage,elapsedMs:Date.now()-began});
+      job.message=failure.message;
+      console.error('Document processing failed:',JSON.stringify(failure.diagnostic));
 
       }
 
@@ -576,7 +584,7 @@ async function processDocument(slot, job, profile) {
           await store.save(job, actor, action, {status:job.status}, {}, job.status === 'complete', profile);
           if (profile && job.status === 'complete') profile.assetsReadyAtMs = Date.now();
         } catch (error) {
-          console.error('Persistence failed:', error.code || error.name);
+          console.error('Persistence failed:',JSON.stringify(processingFailure(error,{documentId:job.id,stage:'persistence',elapsedMs:Date.now()-began}).diagnostic));
           // Recovery reads the durable row and retries work whose save did not commit.
           slot.retryLater = true;
         } finally {
@@ -610,7 +618,7 @@ async function runSlot(slot, candidate) {
     await processDocument(slot, job, profile);
   } catch (error) {
     slot.retryLater = true;
-    console.error('OCR job setup failed:', error.code || error.name);
+    console.error('OCR job setup failed:',JSON.stringify(processingFailure(error,{documentId:candidate.id,stage:'setup'}).diagnostic));
   } finally {
     await fs.rm(path.join(runtime, candidate.id), {recursive:true, force:true, maxRetries:3, retryDelay:100})
       .catch(error => console.error('OCR scratch cleanup failed:', error.code || error.name));
