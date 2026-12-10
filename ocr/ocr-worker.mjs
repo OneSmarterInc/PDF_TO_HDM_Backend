@@ -6,7 +6,7 @@ import {createPool,databaseError} from '../db/index.mjs';
 import {audit,passwordPolicy} from '../security.mjs';
 import http from 'node:http';
 import {availableParallelism} from 'node:os';
-import {serverConfig,pdfRenderTimeoutMs} from '../deployment-config.mjs';
+import {serverConfig,pdfRenderTimeoutMs,pageOcrTimeoutMs} from '../deployment-config.mjs';
 
 import path from 'node:path';
 
@@ -55,6 +55,7 @@ const {mode:modelMode,required:requireOvis,origin:localOvisOrigin} = ovisDeploym
 
 const {port,host,origin}=serverConfig();
 const renderTimeoutMs=pdfRenderTimeoutMs();
+pageOcrTimeoutMs(); // Validate page OCR configuration before accepting work.
 if(process.env.NODE_ENV==='production')passwordPolicy(process.env.TEMPORARY_PASSWORD);
 
 const platformPython=process.platform==='win32'?'Scripts/python.exe':'bin/python';
@@ -230,7 +231,7 @@ async function processDocument(slot, job, profile) {
       const neuralStarted = now();
       let neuralTask = neuralPages.length ? runJob(python, [path.join(ocrDir,'read_pages.py'), job.dir,
         ...neuralPages.map(page => String(page.number))], {
-        timeout:Math.max(180000,neuralPages.length*90000), windowsHide:true, maxBuffer:1024*1024,
+        timeout:pageOcrTimeoutMs(neuralPages.length), windowsHide:true, maxBuffer:1024*1024,
       }) : Promise.resolve();
 
       if (profile && neuralPages.length) {

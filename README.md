@@ -10,6 +10,8 @@ The latest local feature, security, failure-path and browser checks are recorded
 
 ## AWS team: start here
 
+Page-text OCR now has a 20-minute baseline: `OCR_PAGE_TIMEOUT_SECONDS=1200`. The effective timeout is the larger of this baseline and 90 seconds per OCR page, preserving the existing allowance for large PDFs. The setting accepts 1–3600 seconds, requires an updated backend image, and takes effect after worker restart. This changes the RapidOCR page-reading subprocess deadline; it does not change field verification, AI-provider, rendering, or load-balancer timeouts. It gives slow processing more time, but does not resolve resource exhaustion or a stalled engine.
+
 PDF rendering has a 300-second timeout by default. Set `OCR_PDF_RENDER_TIMEOUT_SECONDS=300` in the backend task environment to make it explicit (valid range: 1–3600 seconds). This applies only to `render_pdf.py`; other OCR stages and load-balancer timeouts are separate. Rebuild and deploy the updated backend image to receive this setting, and restart the worker after later environment changes. Retry the affected PDF and check the stage-specific logs to verify whether the additional rendering time resolves the failure.
 
 - [CloudFormation template](deploy/aws-cloudformation.json): private single-task Fargate service and HTTPS load balancer. Desired count defaults to zero until preparation is complete.
