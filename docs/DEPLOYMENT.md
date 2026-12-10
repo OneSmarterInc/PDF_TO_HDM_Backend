@@ -1,10 +1,8 @@
-For the AWS container deployment, use [AWS_DEPLOYMENT.md](AWS_DEPLOYMENT.md).
-
 # Setup and deployment
 
 ## Runtime and local access
 
-Node.js 24+, Python 3.12, PostgreSQL 18 (or a compatible maintained PostgreSQL service), approximately 4 GB available RAM for one OCR worker, and protected disk space for temporary rendering and PostgreSQL assets. React is compiled with Vite. Django/Waitress serves public HTTP and a private Node.js worker performs OCR, verification and Excel export. Historical AWS_READINESS_REPORT.md results apply to the prior image; rebuild and requalify the migrated image before deployment.
+Node.js 24+, Python 3.12, PostgreSQL 18 (or a compatible maintained PostgreSQL service), approximately 4 GB available RAM for one OCR worker, and protected disk space for temporary rendering and PostgreSQL assets. React is compiled with Vite. Django/Waitress serves public HTTP and a private Node.js worker performs OCR, verification and Excel export. Rebuild and requalify the migrated image before deployment.
 
 1. Run `npm ci` in the project directory.
 2. Create `.venv` with Python 3.12; install `requirements.txt`. Set `PYTHON_PATH` if the interpreter is elsewhere. The installed RapidOCR package includes its local models; `models/eng.traineddata` is packaged for Tesseract.
@@ -39,7 +37,7 @@ Excel generation uses project-installed ExcelJS and the same existing worksheet 
 
 Infrastructure/browser scripts use a separate `.env.qa`, port 4318 and their own real PostgreSQL test database. Never point QA scripts at the live database. Prepare an empty QA database with the same migrations, then run scripts/test-auth.mjs, test-users.mjs, test-audit.mjs, test-document-store.mjs, test-reader-browser.cjs, test-isolation.mjs, test-ui.cjs, test-security.mjs, test-xss.cjs and test-cancel-browser.cjs in order. Playwright is a development dependency; tests currently launch installed Edge. `scripts/validate-synthetic.mjs` requires TEST_URL and TEST_AUTH_FILE for authenticated regression. Tests create real isolated QA accounts and records; they are not production mock data.
 
-For existing browser harnesses, serve the dedicated frontend on port 4318 with Vite's `API_PROXY_TARGET` set to the QA backend on a different loopback port. Match the backend's `APP_ORIGIN` to the frontend's browser origin. Requests to port 4318, including API-only QA scripts, can pass through that same proxy. Run `scripts/test-security.mjs` through the deployed Nginx frontend and API route because it asserts production frontend headers and the 404 behavior for retired routes. The [split deployment guide](production-readiness/split-repositories.md) links the standalone browser integration suite.
+For existing browser harnesses, serve the dedicated frontend on port 4318 with Vite's `API_PROXY_TARGET` set to the QA backend on a different loopback port. Match the backend's `APP_ORIGIN` to the frontend's browser origin. Requests to port 4318, including API-only QA scripts, can pass through that same proxy. Run `scripts/test-security.mjs` through the deployed Nginx frontend and API route because it asserts production frontend headers and the 404 behavior for retired routes.
 
 ## Rollback and recovery
 

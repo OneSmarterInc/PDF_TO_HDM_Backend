@@ -1,6 +1,6 @@
 # Production security remediation — 2026-10-31
 
-This report addresses the container and JavaScript dependency blockers recorded in AWS_READINESS_REPORT.md. Final qualification results and the image identity are recorded in `verification/security-remediation.json`. AWS account-specific staging remains a separate deployment gate.
+This report addresses the container and JavaScript dependency blockers from the initial deployment review. Final qualification results and the image identity are recorded in `verification/security-remediation.json`. AWS account-specific staging remains a separate deployment gate.
 
 The final unsuppressed scan returned **0 critical, 0 high, 0 medium, 0 low and 0 unknown** findings across 71 OS, 135 Node and 15 Python package records. npm audit returned zero vulnerabilities; pip-audit returned no advisories for the 15 pinned Python dependencies. The earlier Debian candidate had 55 high/critical OS findings and the earlier npm tree had 7 moderate findings.
 

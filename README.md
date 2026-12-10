@@ -2,7 +2,7 @@
 
 A document-processing portal for uploading PDFs, reviewing automatically extracted information beside the original document, and exporting saved corrections to Excel, JSON or text.
 
-This repository owns the Django/Waitress API, PostgreSQL migrations, private Node.js OCR and export worker, and the local OvisOCR3 sidecar. The [React frontend](https://github.com/OneSmarterInc/PDF_TO_HDM_Frontend) builds and deploys separately. The [two-repository deployment guide](docs/production-readiness/split-repositories.md) describes the connection and release gates.
+This repository owns the Django/Waitress API, PostgreSQL migrations, private Node.js OCR and export worker, and the local OvisOCR3 sidecar. The [React frontend](https://github.com/OneSmarterInc/PDF_TO_HDM_Frontend) builds and deploys separately.
 
 The latest local feature, security, failure-path and browser checks are recorded in [comprehensive QA](docs/COMPREHENSIVE_QA.md).
 
@@ -10,7 +10,6 @@ The latest local feature, security, failure-path and browser checks are recorded
 
 ## AWS team: start here
 
-- [AWS deployment runbook](docs/AWS_DEPLOYMENT.md): network, RDS, secrets, migrations, administrator initialization, deployment and rollback.
 - [CloudFormation template](deploy/aws-cloudformation.json): private single-task Fargate service and HTTPS load balancer. Desired count defaults to zero until preparation is complete.
 - [Database design](docs/DATABASE_DESIGN.md): schemas, roles, migration and backup procedures.
 - [General setup](docs/DEPLOYMENT.md): runtime configuration and local operation.

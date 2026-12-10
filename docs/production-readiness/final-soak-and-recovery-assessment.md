@@ -84,7 +84,7 @@ PostgreSQL stores the durable queue and the worker uses a private HTTP notificat
 
 ## AWS staging gate
 
-The checked-in AWS task definition contains only the portal container and provides no OvisOCR3 endpoint or model container. That is a deployment blocker for the evaluated three-reader configuration. Prepare a staging task with a loopback model service, pinned weights and projector, `--cache-ram 0` and `OCR_OVIS_ORIGIN`. Verify that the task produces all three reader records before any staging benchmark. [AWS template](../../deploy/aws-cloudformation.json) · [AWS runbook](../AWS_DEPLOYMENT.md)
+The checked-in AWS task definition contains only the portal container and provides no OvisOCR3 endpoint or model container. That is a deployment blocker for the evaluated three-reader configuration. Prepare a staging task with a loopback model service, pinned weights and projector, `--cache-ram 0` and `OCR_OVIS_ORIGIN`. Verify that the task produces all three reader records before any staging benchmark. [AWS template](../../deploy/aws-cloudformation.json)
 
 The next milestone is an uninterrupted capped `single` replay targeting the two affected PDFs, followed by a matched replay of the full corpus to establish exact three-reader parity and a meaningful latency tail. Once the local gate passes, use a disposable AWS staging stack to measure Linux cgroup memory, single-task replacement and managed PostgreSQL recovery using synthetic claims. A production pilot requires results from those checks.
 
