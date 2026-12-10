@@ -42,6 +42,7 @@ import {nextDocument} from './scheduling.mjs';
 import {ProviderConnectionError} from './api-providers.mjs';
 import {createReaderPreferences} from './reader-preferences.mjs';
 import {traceStage,processingFailure} from './failure-diagnostics.mjs';
+import {initialPageEngines,trackPageEngine} from './engine-progress.mjs';
 
 
 
@@ -174,6 +175,7 @@ async function processDocument(slot, job, profile) {
     const runJob=(file,args,options)=>traceStage(failureStage,()=>run(file,args,{env:pythonEnv,...options,signal}),options.timeout);
 
     const began=Date.now();job.timings={};let checkpoint=began;
+    job.pageEngines=initialPageEngines();
 
     const timed=stage=>{const now=Date.now();job.timings[stage]=now-checkpoint;checkpoint=now;};
 
@@ -229,10 +231,10 @@ async function processDocument(slot, job, profile) {
       const neuralPages = pages.filter(page => !isClaimInstructionPage(page.embeddedText));
       const ocrStarted = now();
       const neuralStarted = now();
-      let neuralTask = neuralPages.length ? runJob(python, [path.join(ocrDir,'read_pages.py'), job.dir,
+      let neuralTask = trackPageEngine(job.pageEngines,'rapidocr',()=>runJob(python, [path.join(ocrDir,'read_pages.py'), job.dir,
         ...neuralPages.map(page => String(page.number))], {
         timeout:pageOcrTimeoutMs(neuralPages.length), windowsHide:true, maxBuffer:1024*1024,
-      }) : Promise.resolve();
+      }),{skip:!neuralPages.length,signal});
 
       if (profile && neuralPages.length) {
         profile.rapidPageStartMs = neuralStarted - ocrStarted;
@@ -252,7 +254,7 @@ async function processDocument(slot, job, profile) {
         profile.tesseractWarm = !!slot.worker;
         profile.tesseractInitMs = 0;
       }
-      let tesseractTask=traceStage('page_ocr',async()=>{
+      let tesseractTask=trackPageEngine(job.pageEngines,'tesseract',()=>traceStage('page_ocr',async()=>{
 
       if (!slot.worker) {
         const initStarted = now();
@@ -262,6 +264,8 @@ async function processDocument(slot, job, profile) {
           langPath: path.join(root, 'models'), gzip: false, logger: info => {
             if (slot.document && info.status === 'recognizing text') {
               slot.document.pageProgress = Math.round(info.progress * 100);
+              const engine=slot.document.pageEngines?.tesseract;
+              if(engine?.status==='running')engine.percent=slot.document.pageProgress;
             }
           },
         });
@@ -274,6 +278,7 @@ async function processDocument(slot, job, profile) {
       for(const page of pages) {
 
         job.pageProgress=0;
+        Object.assign(job.pageEngines.tesseract,{page:page.number,total:pages.length,percent:0});
 
         const parametersStarted = now();
         await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'3',preserve_interword_spaces:'1'}),signal);
@@ -287,7 +292,7 @@ async function processDocument(slot, job, profile) {
 
       return results;
 
-      });
+      }),{signal});
 
       if (profile) tesseractTask = tesseractTask.finally(() => {profile.tesseractPageEndMs = now() - ocrStarted;});
       let pageReadings;
