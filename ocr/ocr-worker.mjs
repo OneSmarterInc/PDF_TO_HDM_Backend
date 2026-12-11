@@ -1,5 +1,6 @@
 import {createDocumentStore,publicDocument,publicProgress} from './document-store.mjs';
 import {tesseractPreview} from './progressive-results.mjs';
+import {fieldSequenceEnabled,orderFieldTargets,fieldCompletionGate} from './field-sequence.mjs';
 import {applyThreeReaderComparison} from './accuracy.mjs';
 
 
@@ -81,6 +82,7 @@ if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
 }
 const modelParallelism = modelMode === 'independent' ? 2 : 1;
 const parallelThreeReaders = parallelThreeReaderEnabled();
+const sequentialFieldsRequested = fieldSequenceEnabled(process.env);
 const streamApiVerification = (process.env.OCR_STREAM_API_VERIFICATION ?? (requireApi ? '1' : '0')) === '1';
 const apiParallelism = Number(process.env.OCR_API_CONCURRENCY ?? (streamApiVerification||parallelThreeReaders ? 2 : modelParallelism));
 if (!Number.isInteger(apiParallelism) || apiParallelism < 1 || apiParallelism > 4) throw Error('OCR_API_CONCURRENCY must be between 1 and 4');
@@ -201,8 +203,14 @@ async function processDocument(slot, job, profile) {
       return pending.finally(() => record(profile, category + 'InferenceMs', started));
     }
 
-    const pipelineMode=selectPipelineMode(job,parallelThreeReaders);
+    const pipelineMode=selectPipelineMode(job,parallelThreeReaders||sequentialFieldsRequested);
     job.pipelineMode=pipelineMode;
+    const fieldSequence=sequentialFieldsRequested&&pipelineMode==='parallel-three-reader';
+    job.fieldSequence=fieldSequence;
+    delete job.activeField;
+    const sequenceEvent=(event,field)=>{
+      if(fieldSequence&&profile)(profile.fieldSequenceEvents??=[]).push({event,page:field.page,index:field.index,atMs:now()-processingBegan});
+    };
     const coordinator=pipelineMode==='parallel-three-reader'?new ReaderCoordinator({signal,diagnostics:job.readerDiagnostics={}}):null;
     const tesseractAbort=new AbortController();
     const tesseractSignal=coordinator?AbortSignal.any([signal,tesseractAbort.signal]):signal;
@@ -232,12 +240,13 @@ async function processDocument(slot, job, profile) {
       if (profile) profile.processingAtMs = Date.now();
       failureStage='preferences';
       const readWithModel = await readerPreferences.readerFor(job.ownerId, perProviderLimits);
-      const pageFirst = pageFirstVerification(readWithModel,process.env);
-      if(profile)profile.apiVerificationMode=pageFirst?'page-first':'field-crops';
+      if(fieldSequence&&!readWithModel?.isExternal)throw Object.assign(new Error('Field sequence requires an API reader'),{code:'ocr_provider_required'});
+      const pageFirst = !fieldSequence&&pageFirstVerification(readWithModel,process.env);
+      if(profile)profile.apiVerificationMode=fieldSequence?'field-sequence':pageFirst?'page-first':'field-crops';
       const pageReadings = new Map();
       const acceptedPageReadings = [];
       if (requireApi && !readWithModel) throw Object.assign(new Error('OCR API provider required'), {code:'ocr_provider_required'});
-      const streaming = Boolean(coordinator)||(streamApiVerification && readWithModel?.isExternal);
+      const streaming = !fieldSequence&&(Boolean(coordinator)||(streamApiVerification && readWithModel?.isExternal));
       const readerParallelism = readWithModel?.isExternal ? apiParallelism : modelParallelism;
       const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
       signal.throwIfAborted();
@@ -257,7 +266,7 @@ async function processDocument(slot, job, profile) {
       timed('renderMs');
 
       step = now();
-      const saved = job.forceFreshOcr || requireApi || requireOvis ? null : await findSavedReview(pool, job.sha256, job.ownerId);
+      const saved = job.forceFreshOcr || requireApi || requireOvis || fieldSequence ? null : await findSavedReview(pool, job.sha256, job.ownerId);
 
       record(profile, 'savedReviewLookupMs', step);
       if(savedReviewMatches(saved,job.sha256,pages)){
@@ -377,9 +386,11 @@ async function processDocument(slot, job, profile) {
         const {data} = await recognize(path.join(job.dir,`page-${page.number}.png`),'tesseractPage');
 
         results.push(data);
-        job.previewPages.push(tesseractPreview(data,page));
-        job.previewRevision++;
-        if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
+        if(!fieldSequence){
+          job.previewPages.push(tesseractPreview(data,page));
+          job.previewRevision++;
+          if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
+        }
         tessReady.get(page.number).resolve(data);
 
       }
@@ -466,6 +477,7 @@ async function processDocument(slot, job, profile) {
         let fields=organized.fields.flatMap((field,index)=>
           selectiveCloseups && canSkipFieldCloseup(field) ? [] :
           [{page:page.number,index,label:field.label,bbox:field.bbox,...(readWithModel?{ovis:modelMode}:{}),...(coordinator?{parallelReaders:true}:{})}]);
+        if(fieldSequence)fields=orderFieldTargets(fields,organized).map(field=>({...field,ovis:'single',waitForComparison:true}));
         coordinator?.register(fields);
         if(pageFirst && fields.length){
           job.message='Comparing the two page OCR readings with the API page reading…';
@@ -538,6 +550,15 @@ async function processDocument(slot, job, profile) {
           field.backgroundVerification='complete';
           field.verification={status:field.ocrComparison.needsReview?'attention':'passed',messages:[]};
           job.previewRevision++;
+          if(fieldSequence){
+            sequenceEvent('published',crop);
+            if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
+            job.verified=readings.filter(r=>job.pages.find(p=>p.number===r.page)?.fields[r.index]?.backgroundVerification==='complete').length;
+            // Python keeps its loaded model and rendered page while waiting.
+            // Release the next field only AFTER publishing this comparison.
+            void fs.writeFile(path.join(job.dir,fieldCompletionGate(crop)),'1',{signal})
+              .catch(error=>slot.controller.abort(error));
+          }
         };
         const profileRequest=profile ? request=>ovisRequests.push(request) : undefined;
         const cropLabel=crop=>job.pages.find(page=>page.number===crop.page).fields[crop.index].label;
@@ -563,6 +584,7 @@ async function processDocument(slot, job, profile) {
           if(ovisReadings.has(cropKey(crop)))throw Error('Duplicate model field response');
           coordinator?.field('ai',crop,result);
           ovisReadings.set(cropKey(crop),result);
+          sequenceEvent('model_done',crop);
           publishField(crop);
           ovisCompleted++;
           if(job.message===modelProgress) job.verified=ovisCompleted;
@@ -589,6 +611,7 @@ async function processDocument(slot, job, profile) {
 
           // Keep the retained Tesseract worker's page-before-crop order and parameters.
           await tesseractTask;
+          sequenceEvent('tesseract_started',reading);
           if(coordinator&&tesseractFailed)throw Error('Tesseract page reader unavailable');
           const page = job.pages.find(p=>p.number===reading.page);
           const field = page?.fields[reading.index];
@@ -624,6 +647,7 @@ async function processDocument(slot, job, profile) {
             }
           }
           reading.independent.durationMs=performance.now()-tesseractStarted;
+          sequenceEvent('tesseract_done',reading);
         };
         const consumer=serialConsumer(async reading=>{
           if(coordinator){
@@ -637,11 +661,11 @@ async function processDocument(slot, job, profile) {
             coordinator.field('tesseract',reading,reading.independent);
             coordinator.diagnostics.readers.tesseract.retryCount+=Math.max(0,(reading.independentAttempts?.length||1)-1);
           }else await readTesseractCrop(reading);
-          readings.push(reading);job.verified=readings.length;job.verifyTotal=pending.length;
+          readings.push(reading);if(!fieldSequence)job.verified=readings.length;job.verifyTotal=pending.length;
           publishField(reading);
         });
 
-        const parallelism = fieldProcesses;
+        const parallelism = fieldSequence?1:fieldProcesses;
         const stream = streaming ? streamReadyFieldPages : streamFieldPages;
         let verificationError;
         try {
@@ -660,10 +684,12 @@ async function processDocument(slot, job, profile) {
             const input = path.join(job.dir, `verify-input-${page}.json`);
             const output = path.join(job.dir, `verify-output-${page}.json`);
             const batchSignal = AbortSignal.any([signal, pageSignal]);
+            if(fieldSequence)await Promise.all(fields.map(field=>fs.rm(path.join(job.dir,fieldCompletionGate(field)),{force:true})));
+            const cropTimeout=fieldSequence?Math.max(120000,fields.length*600000):Math.max(120000,fields.length*5000);
             await fs.writeFile(input, JSON.stringify(fields), {signal:batchSignal});
             const cropProcessStarted = now();
             const verification = runPython(slot, path.join(ocrDir,'verify_regions.py'),[job.dir,input,output], {
-              env:pythonEnv, signal:batchSignal, timeout:Math.max(120000,fields.length*5000), windowsHide:true, maxBuffer:32*1024*1024,
+              env:pythonEnv, signal:batchSignal, timeout:cropTimeout, windowsHide:true, maxBuffer:32*1024*1024,
             });
             let buffer = '', streamError;
             const streamed = [];
@@ -681,6 +707,13 @@ async function processDocument(slot, job, profile) {
                     const task=JSON.parse(line.slice(separator+1));
                     task.readyAt=performance.now();
                     for(const crop of task.crops||[task])checkMapping(crop,seenModel);
+                    if(fieldSequence){
+                      if(task.crops)throw Error('Field sequence requires individual crops');
+                      job.activeField={page:task.page,index:task.index,label:cropLabel(task)};
+                      sequenceEvent('started',task);
+                      job.message=`Checking ${cropLabel(task)} on page ${task.page} with all three readers…`;
+                      job.previewRevision++;
+                    }
                     modelLanes[nextModelLane++%modelLanes.length].push(task);
                     continue;
                   }
@@ -697,13 +730,14 @@ async function processDocument(slot, job, profile) {
                     if(typeof reading.text!=='string'||!Number.isFinite(reading.confidence)||!Array.isArray(reading.variants)||
                       reading.variants.some(v=>typeof v.text!=='string'||!Number.isFinite(v.confidence)))throw Error('Malformed field reading');
                     rapidReadings.set(cropKey(reading),reading);
+                    sequenceEvent('rapid_done',reading);
                     publishField(reading);
                     coordinator.field('rapidocr',reading,reading);
                   }else emit(reading);
-                } catch (error) { streamError = error; }
+                } catch (error) { streamError = error;if(fieldSequence)slot.controller.abort(error); }
               }
             });
-            const cropResult = await traceStage('field_ocr',()=>verification,Math.max(120000,fields.length*5000));
+            const cropResult = await traceStage('field_ocr',()=>verification,cropTimeout);
             record(profile, 'rapidCropProcessMs', cropProcessStarted);
             childTimings(profile, cropResult.stdout);
             if (streamError) throw streamError;

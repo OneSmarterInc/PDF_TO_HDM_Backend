@@ -10,6 +10,8 @@ The reader now exposes provisional Tesseract fields as each page finishes, while
 
 Gemini uses page-first API comparison by default: one initial page extraction, then close-up rereads only for unresolved fields. Tesseract previews remain immediate and provisional. Set `OCR_PAGE_FIRST=0` to use the previous crop-only path, or `OCR_PAGE_FIRST=1` to opt other API providers into page-first verification. Neither mode relaxes the independent-reading requirement. See the [live same-PDF validation](docs/production-readiness/page-first-progressive-results.md) for timings, review counts and accuracy limits.
 
+Local sequential-field trial: set `OCR_FIELD_SEQUENCE=1` and restart the worker. New jobs locate the page fields, then check Patient name, Date of birth, Address and the remaining fields in order. RapidOCR, Tesseract and the connected API reader run concurrently on the current field; its comparison is published before the next field starts. Unfinished values are hidden, and genuine disagreements remain in Needs review. This mode overrides page-first extraction and provisional Tesseract display, requires an API reader, and reuses the loaded OCR model and rendered page between fields. It is disabled unless explicitly configured. See [local validation](docs/production-readiness/local-field-sequence.md).
+
 **AWS handoff status:** the previously reported container and JavaScript dependency security blockers have been remediated. Historical evidence applies to the image that was scanned. Requalify each new image. Read [security remediation and release evidence](docs/SECURITY_REMEDIATION.md) and complete the AWS staging gates before public deployment. The repository does not contain production credentials or client documents.
 
 ## AWS team: start here

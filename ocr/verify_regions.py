@@ -16,6 +16,7 @@ from PIL import Image
 
 from engine_cache import get_engine
 from crop_evidence import optional_cell_blank
+from field_sequence import wait_for_comparison
 if detail:
     from rapid_profile import attach
     imports_ms = (time.perf_counter()-script_start)*1000
@@ -219,6 +220,8 @@ for job in jobs:
     out.append(reading)
 
     print('FIELD_RESULT:'+json.dumps(reading),flush=True)
+    if job.get('waitForComparison'):
+        wait_for_comparison(folder,number,job['index'])
 
 emit_ovis_batch()
 pdf.close()

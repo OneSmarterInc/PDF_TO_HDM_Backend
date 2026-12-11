@@ -20,8 +20,14 @@ export function visiblePages(job){
   for(const page of job.pages||[]){
     const preview=pages.get(page.number);
     // Preserve the first readable value while the independent checks run.
-    const fields=(page.fields||[]).map(field=>{
+    const fields=(page.fields||[]).map((field,index)=>{
       if(field.backgroundVerification==='complete')return field;
+      if(job.fieldSequence){
+        const active=job.activeField?.page===page.number&&job.activeField?.index===index;
+        return {group:field.group,label:field.label,bbox:field.bbox,value:'',
+          status:'pending',verificationPending:true,verificationQueued:!active,
+          verificationActive:active,verification:{status:'pending',messages:[]}};
+      }
       const first=preview?.fields.find(f=>f.group===field.group&&f.label===field.label);
       return {...field,value:first?.value??field.value,verificationPending:true,
         status:'provisional',verification:{status:'pending',messages:[]},ocrComparison:undefined};
