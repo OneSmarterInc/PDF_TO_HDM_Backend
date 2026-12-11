@@ -238,6 +238,21 @@ def documents(request,actor,suffix=''):
     return JsonResponse(document(row))
 
 def apply_correction(doc,change):
+    if 'acceptReading' in change:
+        index=change['acceptReading']
+        pi=change.get('page'); fi=change.get('field')
+        if (type(index) is not int or index<0 or type(pi) is not int or pi<0
+                or type(fi) is not int or fi<0 or type(change.get('version')) is not int
+                or 'value' in change or 'confirm' in change):
+            raise ApiError(400, 'Select a saved OCR reading using the current document version.')
+        try: reading=doc['pages'][pi]['fields'][fi]['ocrComparison']['readings'][index]
+        except (IndexError,KeyError,TypeError): raise ApiError(400, 'Invalid OCR reading.')
+        value=reading.get('normalizedValue') or reading.get('text')
+        if reading.get('state')!='read' or not isinstance(value,str) or not value.strip() or len(value)>4000:
+            raise ApiError(400, 'This reader has no value to accept.')
+        field=apply_correction(doc,{'page':pi,'field':fi,'value':value.strip()})
+        field.update(manuallyConfirmed=True,acceptedReading=index)
+        return field
     confirm = change.get('confirm', False)
     if type(confirm) is not bool or (confirm and ('value' in change or type(change.get('version')) is not int)):
         raise ApiError(400, 'Confirm the saved field using the current document version.')
@@ -252,6 +267,7 @@ def apply_correction(doc,change):
         field.update(reviewed=True, manuallyConfirmed=True)
     else:
         field.pop('manuallyConfirmed', None)
+        field.pop('acceptedReading', None)
         if field.get('kind')=='checkbox':
             if value!='None selected' and value not in [o['label'] for o in field['options']]:
                 raise ApiError(400,'Choose one of the printed options, or None selected.')
@@ -297,8 +313,9 @@ def correct(request,actor,job_id):
         doc=worker.call('/verify','POST',doc)
         version=row['version']+1; doc['version']=version
         query('UPDATE documents SET result=%s,version=%s,updated_at=now() WHERE id=%s',[encoded(doc),version,job_id])
-        action = 'document_field_confirmed' if payload.get('confirm') else 'document_updated'
+        action = 'document_field_confirmed' if payload.get('confirm') or 'acceptReading' in payload else 'document_updated'
         metadata = {'count':len(fields),'fields':fields} if batch else fields[0]
+        if 'acceptReading' in payload: metadata['acceptedReading']=payload['acceptReading']
         audit(request,actor,action,'documents',job_id,metadata)
     response = {'version':version,'pages':doc['pages'],'verification':doc['verification']}
     if not batch:

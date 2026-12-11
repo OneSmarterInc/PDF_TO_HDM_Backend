@@ -3,6 +3,7 @@ import {tesseractPreview} from './progressive-results.mjs';
 import {fieldSequenceEnabled,orderFieldTargets,fieldCompletionGate} from './field-sequence.mjs';
 import {applyThreeReaderComparison} from './accuracy.mjs';
 import {locatePriorityFields,tesseractLayoutTokens,mergeLocatedPage} from './early-fields.mjs';
+import {OrderedFieldWindow} from './ordered-fields.mjs';
 
 
 import 'dotenv/config';
@@ -111,6 +112,9 @@ if (tuningThreads && (!Number.isInteger(neuralThreads) || neuralThreads < 1 || n
   throw Error('OCR_NEURAL_THREADS must be an integer between 1 and 4');
 }
 const pythonEnv = {...process.env};
+// Page OCR and crop OCR run together. Do not let each OpenCV operation
+// create a machine-sized thread pool on top of their inference threads.
+pythonEnv.OCR_LIMIT_OPENCV_THREADS??='1';
 if (!profiling || origin !== 'http://127.0.0.1:4318') delete pythonEnv.OCR_PROFILE_DETAIL;
 if (tuningThreads) pythonEnv.OCR_NEURAL_THREADS = String(neuralThreads);
 if (concurrency > 1) pythonEnv.OCR_LIMIT_OPENCV_THREADS = '1';
@@ -433,6 +437,7 @@ async function processDocument(slot, job, profile) {
       if(!streaming)await pagesFinished;
       const pending=[];
       const earlyBatches=new Map();
+      const locatedPages=new Map();
       const selectiveCloseups = !readWithModel && process.env.OCR_SELECTIVE_CLOSEUPS === '1';
       let verificationStarted;
       let verificationWallStarted;
@@ -445,21 +450,23 @@ async function processDocument(slot, job, profile) {
         return chosen;
       } : undefined;
       if (profile) profile.pageReconciliationMs = 0;
-      for(const page of pages){
-        let early;
-        if(fieldSequence&&!isClaimInstructionPage(page.embeddedText)){
-          early=locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true});
+      const passes=fieldSequence?[...pages.map(page=>({page,locate:true})),...pages.map(page=>({page,locate:false}))]:pages.map(page=>({page,locate:false}));
+      for(const {page,locate} of passes){
+        let early=locatedPages.get(page.number);
+        if(locate&&!isClaimInstructionPage(page.embeddedText)){
+          early=locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true,allFields:true});
           if(!early){
             const candidates=[
               neuralReady.get(page.number).promise.then(async()=>{
                 const tokens=JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
-                return locatePriorityFields(page,tokens,page.embeddedText||tokens.map(t=>t.text).join('\n'));
+                return locatePriorityFields(page,tokens,page.embeddedText||tokens.map(t=>t.text).join('\n'),{allFields:true});
               }),
-              tessReady.get(page.number).promise.then(data=>locatePriorityFields(page,tesseractLayoutTokens(data),data?.text)),
+              tessReady.get(page.number).promise.then(data=>locatePriorityFields(page,tesseractLayoutTokens(data),data?.text,{allFields:true})),
             ].map(p=>p.then(value=>{if(!value)throw Error('Layout not ready');return value;}));
             early=await abortable(Promise.any(candidates).catch(()=>null),readySignal);
           }
           if(early){
+            locatedPages.set(page.number,early);
             // Dedicated crop worker avoids queuing behind full-page Tesseract.
             fieldWorker??=await createWorker('eng',1,{cachePath:path.join(root,'models'),cacheMethod:'readOnly',langPath:path.join(root,'models'),gzip:false});
             job.pages.push(early);job.previewRevision++;
@@ -473,8 +480,12 @@ async function processDocument(slot, job, profile) {
             await abortable(finished.promise,readySignal);
             earlyBatches.delete(page.number);
             if(fields.some(f=>early.fields[f.index].backgroundVerification!=='complete'))throw Error('Early field verification did not finish');
+            job.message=`All ${fields.length} mapped field checks finished on page ${page.number}. Finishing page coverage checks…`;
+            job.processingPhase='coverage';job.previewRevision++;
           }
         }
+        // Finish all available field queues before joining full-page coverage.
+        if(locate)continue;
         const [,pageData]=await abortable(Promise.all([neuralReady.get(page.number).promise,tessReady.get(page.number).promise]),readySignal);
         let data=pageData;
         let neural;
@@ -575,15 +586,17 @@ async function processDocument(slot, job, profile) {
         const ovisRequests=profile?[]:null;
         let ovisCompleted=0;
         const cropKey=({page,index})=>page+':'+index;
-        const publishField=crop=>{
-          if(!readWithModel)return;
+        let sequenceWindow;
+        const publishOneField=crop=>{
+          if(!readWithModel)return false;
           const key=cropKey(crop);
           const local=readings.find(r=>cropKey(r)===key);
           const rapid=coordinator?rapidReadings.get(key):local;
           const model=ovisReadings.get(key);
-          if(!local||!rapid||!model)return;
+          if(!local||!rapid||!model)return false;
           const field=job.pages.find(p=>p.number===crop.page)?.fields[crop.index];
-          if(!field||field.backgroundVerification==='complete')return;
+          if(!field)return false;
+          if(field.backgroundVerification==='complete')return true;
           applyThreeReaderComparison(field,{...rapid,independent:local.independent,
             independentAttempts:local.independentAttempts,ovis:model},job.id,crop.page,crop.index,readWithModel.readerName);
           field.backgroundVerification='complete';
@@ -595,11 +608,20 @@ async function processDocument(slot, job, profile) {
             sequenceEvent('published',crop);
             if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
             job.verified=readings.filter(r=>job.pages.find(p=>p.number===r.page)?.fields[r.index]?.backgroundVerification==='complete').length;
-            // Python keeps its loaded model and rendered page while waiting.
-            // Release the next field only AFTER publishing this comparison.
-            void fs.writeFile(path.join(job.dir,fieldCompletionGate(crop)),'1',{signal})
-              .catch(error=>slot.controller.abort(error));
           }
+          return true;
+        };
+        const publishField=crop=>{
+          if(!sequenceWindow){publishOneField(crop);return;}
+          sequenceWindow.drain(publishOneField);
+          const active=sequenceWindow.active;
+          if(active){
+            job.activeField={page:active.page,index:active.index,label:cropLabel(active)};
+            job.message=`Checking ${cropLabel(active)} on page ${active.page} with all three readers…`;
+          }
+          const release=sequenceWindow.release(field=>rapidReadings.has(cropKey(field))&&readings.some(r=>cropKey(r)===cropKey(field)));
+          if(release)void fs.writeFile(path.join(job.dir,fieldCompletionGate(release)),'1',{signal})
+            .catch(error=>slot.controller.abort(error));
         };
         const profileRequest=profile ? request=>ovisRequests.push(request) : undefined;
         const cropLabel=crop=>job.pages.find(page=>page.number===crop.page).fields[crop.index].label;
@@ -713,6 +735,7 @@ async function processDocument(slot, job, profile) {
         try {
           await stream(streaming ? preparePages : batches, parallelism, async (fields, emit, pageSignal) => {
             const produce=async()=>{
+            sequenceWindow=fieldSequence?new OrderedFieldWindow(fields):null;
             for(const field of fields){
               if(!job.pages.find(p=>p.number===field.page).fields[field.index].recheckEarlyField)continue;
               const key=cropKey(field);
@@ -759,9 +782,11 @@ async function processDocument(slot, job, profile) {
                     for(const crop of task.crops||[task])checkMapping(crop,seenModel);
                     if(fieldSequence){
                       if(task.crops)throw Error('Field sequence requires individual crops');
-                      job.activeField={page:task.page,index:task.index,label:cropLabel(task)};
+                      sequenceWindow.start(task);
+                      const active=sequenceWindow.active;
+                      job.activeField={page:active.page,index:active.index,label:cropLabel(active)};
                       sequenceEvent('started',task);
-                      job.message=`Checking ${cropLabel(task)} on page ${task.page} with all three readers…`;
+                      job.message=`Checking ${cropLabel(active)} on page ${active.page} with all three readers…`;
                       job.previewRevision++;
                     }
                     modelLanes[nextModelLane++%modelLanes.length].push(task);

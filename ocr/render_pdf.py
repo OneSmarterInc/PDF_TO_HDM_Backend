@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-if os.getenv('OCR_LIMIT_OPENCV_THREADS') == '1':
+if os.getenv('OCR_LIMIT_OPENCV_THREADS', '1') == '1':
     cv2.setNumThreads(1)
 
 def straighten(image):
@@ -58,7 +58,28 @@ with pdfium.PdfDocument(source) as pdf:
                 # PDF text is used only to locate printed headings. All published
                 # values still come from three independent image readers.
                 layout_tokens = []
+                value_tokens = []
                 if not rotation:
+                    word=[]; boxes=[]
+                    def flush_word():
+                        if word and boxes:
+                            value_tokens.append({'text': ''.join(word), 'confidence': 100,
+                                'bbox': {'x0': min(b[0] for b in boxes)*image.width/width,
+                                         'x1': max(b[2] for b in boxes)*image.width/width,
+                                         'y0': (height-max(b[3] for b in boxes))*image.height/height,
+                                         'y1': (height-min(b[1] for b in boxes))*image.height/height}})
+                        word.clear(); boxes.clear()
+                    for char_index in range(textpage.count_chars()):
+                        char=textpage.get_text_range(char_index,1)
+                        if not char or char.isspace():
+                            flush_word(); continue
+                        rect=textpage.get_charbox(char_index)
+                        if rect[3]-rect[1]>height*.03:
+                            flush_word(); continue
+                        if boxes and (abs(rect[1]-boxes[-1][1])>height*.004 or rect[0]<boxes[-1][0]):
+                            flush_word()
+                        word.append(char); boxes.append(rect)
+                    flush_word()
                     for rect_index in range(textpage.count_rects()):
                         left, bottom, right, top = textpage.get_rect(rect_index)
                         if top-bottom > height*.03:
@@ -73,7 +94,7 @@ with pdfium.PdfDocument(source) as pdf:
                                          'y0': (height-top) * image.height / height,
                                          'y1': (height-bottom) * image.height / height}})
             timings['pdfInspectionMs'] += (clock()-started)*1000
-            pages.append({'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation,'layoutTokens':layout_tokens})
+            pages.append({'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation,'layoutTokens':layout_tokens,'layoutValueTokens':value_tokens})
 (folder / 'pages.json').write_text(json.dumps(pages), encoding='utf-8')
 if os.getenv('OCR_PROFILE') == '1':
     print('OCR_CHILD_TIMING:'+json.dumps(timings), flush=True)

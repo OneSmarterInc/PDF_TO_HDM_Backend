@@ -296,3 +296,30 @@ class DocumentContracts(SimpleTestCase):
             self.assertEqual(error.exception.status, status)
             verify.assert_not_called()
             write.assert_not_called()
+
+
+class AcceptOcrReadingContracts(SimpleTestCase):
+    def test_accepts_saved_reader_atomically_and_preserves_evidence(self):
+        reading={'state':'read','text':' 00123 ','normalizedValue':'00123','reader':'Tesseract'}
+        field={'group':'Service 1','label':'CPT / HCPCS','value':'','ocrComparison':{'readings':[reading]}}
+        doc={'pages':[{'fields':[field],'serviceLines':[{'line':1,'values':['']*12}]}]}
+        result=documents.apply_correction(doc,{'page':0,'field':0,'acceptReading':0,'version':1})
+        self.assertEqual(result['value'],'00123')
+        self.assertTrue(result['manuallyConfirmed'])
+        self.assertEqual(result['acceptedReading'],0)
+        self.assertEqual(result['ocrComparison']['readings'],[reading])
+        self.assertEqual(doc['pages'][0]['serviceLines'][0]['values'][4],'00123')
+        documents.apply_correction(doc,{'page':0,'field':0,'value':'00999'})
+        self.assertNotIn('acceptedReading',field)
+        self.assertNotIn('manuallyConfirmed',field)
+
+    def test_rejects_missing_unavailable_and_client_supplied_values(self):
+        doc={'pages':[{'fields':[{'group':'Patient','label':'Patient name','value':'',
+            'ocrComparison':{'readings':[{'state':'unavailable','text':''}]}}]}]}
+        base={'page':0,'field':0,'acceptReading':0,'version':1}
+        for change in [base,{**base,'acceptReading':-1},{**base,'acceptReading':True},
+                       {**base,'acceptReading':7},{**base,'value':'invented'},
+                       {**base,'confirm':True},{k:v for k,v in base.items() if k!='version'}]:
+            with self.subTest(change=change), self.assertRaises(security.ApiError):
+                documents.apply_correction(doc,change)
+        self.assertEqual(doc['pages'][0]['fields'][0]['value'],'')

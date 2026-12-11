@@ -8,7 +8,10 @@ function duration(profile, key, started){
 export function publicDocument(job){const {dir,ownerId,created,persisting,readerCheckpoint,previewPages,...data}=job;return {...data,pages:visiblePages(job)};}
 export function publicProgress(job){
   const {id,name,status,message,completed,total,pageProgress,verified,verifyTotal,pageEngines}=job;
+  const fields=(job.pages||[]).flatMap(page=>page.fields||[]);
     return {id,name,status,message,completed,total,pageProgress,verified,verifyTotal,pageEngines,processingPhase:job.processingPhase,fieldSequence:job.fieldSequence,
+    fieldsFound:fields.length,fieldsChecked:fields.filter(f=>f.backgroundVerification==='complete').length,
+    fieldsAgreed:fields.filter(f=>f.backgroundVerification==='complete'&&f.ocrComparison?.agreed).length,
     previewRevision:job.previewRevision||0,partialResultsAvailable:Boolean(job.previewPages?.length||job.pages?.length)};
 }
 export function createDocumentStore(pool,runtime){

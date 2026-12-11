@@ -23,7 +23,7 @@ if detail:
 
 folder=pathlib.Path(sys.argv[1]); jobs=json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
 
-if os.getenv('OCR_LIMIT_OPENCV_THREADS') == '1':
+if os.getenv('OCR_LIMIT_OPENCV_THREADS', '1') == '1':
     cv2.setNumThreads(1)
 neural_threads = os.getenv('OCR_NEURAL_THREADS')
 clock = time.perf_counter if os.getenv('OCR_PROFILE') == '1' else lambda: 0
@@ -197,8 +197,16 @@ for job in jobs:
         print('TESSERACT_CROP:'+json.dumps(tess_crop),flush=True)
 
     variants=[]
+    previous_variant=None
 
     for variant in [original_gray,gray]:
+
+        if previous_variant is not None and np.array_equal(previous_variant,variant):
+            # These are variants of ONE reader, not independent reader votes.
+            # Keep both evidence entries without repeating identical inference.
+            variants.append({**variants[-1],**({'durationMs':0} if job.get('ovis') else {})})
+            timings['rapidCropIdenticalVariantReuseCalls']=timings.get('rapidCropIdenticalVariantReuseCalls',0)+1
+            continue
 
         padded=cv2.copyMakeBorder(variant,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
 
@@ -214,6 +222,7 @@ for job in jobs:
 
                          'confidence':min([float(r[1])*100 for r in readings],default=0),
                          **({'durationMs':(time.perf_counter()-variant_started)*1000} if job.get('ovis') else {})})
+        previous_variant=variant
 
     reading = tess_crop if job.get('parallelReaders') else prepare_tesseract_crop()
     reading.update(**variants[1],variants=variants)

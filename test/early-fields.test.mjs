@@ -3,10 +3,23 @@ import assert from 'node:assert/strict';
 import {locatePriorityFields,mergeLocatedPage,tesseractLayoutTokens} from '../ocr/early-fields.mjs';
 import {visiblePages} from '../ocr/progressive-results.mjs';
 import {ReaderCoordinator} from '../ocr/reader-coordinator.mjs';
+import {publicProgress} from '../ocr/document-store.mjs';
 
 const page={number:1,width:720,height:864,embeddedText:'HEALTH INSURANCE CLAIM FORM 08/05'};
 const token=(text,x,y)=>({text,confidence:99,bbox:{x0:x,y0:y,x1:x+100,y1:y+5}});
 const anchors=[token('2. PATIENT NAME',60,159),token('4. INSURED NAME',410,159),token('25. FEDERAL TAX',60,709)];
+
+test('populated patient and service fields queue immediately without adding empty template cells',()=>{
+ const city=token('DENVER',60,216),procedure={...token('99213',233,696),bbox:{x0:233,x1:253,y0:696,y1:701}};
+ const located=locatePriorityFields(page,[...anchors,city,procedure],page.embeddedText,{allFields:true});
+ assert.equal(located.fields.length,5);
+ assert.deepEqual(located.fields.slice(0,4).map(f=>f.label),['Patient name','Date of birth','Address','City']);
+ assert.ok(located.fields.some(f=>f.group==='Service 6'&&f.label==='CPT / HCPCS'));
+ assert.equal(located.checkboxRequests.length,11);
+ located.fields[0].backgroundVerification='complete';located.fields[0].ocrComparison={agreed:false};
+ const progress=publicProgress({pages:[located]});
+ assert.equal(progress.fieldsFound,5);assert.equal(progress.fieldsChecked,1);assert.equal(progress.fieldsAgreed,0);
+});
 
 test('printed headings locate priority crops without patient readings',()=>{
  const located=locatePriorityFields(page,anchors);

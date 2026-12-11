@@ -3,24 +3,31 @@ import {extractAccurate} from './accuracy.mjs';
 
 // Layout evidence is not a reader vote. Only anchored professional forms can
 // enter this path; unknown/scanned layouts fall back to the page readers.
-export function locatePriorityFields(page,tokens,text=page.embeddedText,{embedded=false}={}){
+export function locatePriorityFields(page,tokens,text=page.embeddedText,{embedded=false,allFields=false}={}){
   const data={text,blocks:[]};
   const organized=organize(data,page);
   if(organized.type!=='Professional claim')return null;
   const headings=(tokens||[]).filter(t=>typeof t.text==='string'&&t.bbox&&['x0','y0','x1','y1'].every(k=>Number.isFinite(t.bbox[k]))&&t.bbox.y1-t.bbox.y0<page.height*.03)
     .map(t=>({...t,text:t.text.split(/\r?\n/)[0]}));
-  const result=extractAccurate(headings,data,{...organized,locatingFields:true});
-  const fields=['Patient name','Date of birth','Address'].map(label=>
+  // Headings establish alignment; word boxes discover populated fields. Their
+  // text is location evidence only and is never published as a reader vote.
+  const values=embedded?(page.layoutValueTokens||[]):tokens||[];
+  const anchors=headings.filter(t=>/^(?:2PATIENT|4INSURED|25FEDERAL)/.test(t.text.toUpperCase().replace(/[^A-Z0-9]/g,'')));
+  const result=extractAccurate([...anchors,...values],data,{...organized,locatingFields:true});
+  const priority=['Patient name','Date of birth','Address'].map(label=>
     result.fields.find(f=>f.group==='Patient'&&f.label===label));
+  const fields=allFields?[...priority,...result.fields.filter(f=>!priority.includes(f))]:priority;
   if(fields.some(f=>!f||f.bbox.x0<0||f.bbox.y0<0||f.bbox.x1>page.width||f.bbox.y1>page.height))return null;
   // PDF glyph bounds are tighter than OCR heading boxes. Include a small
   // margin above early crops so ascenders/date digits are not clipped.
   if(embedded)for(const field of fields)if(field.label==='Date of birth')field.bbox={...field.bbox,y0:Math.max(0,field.bbox.y0-page.height*.002)};
-  return {...organized,fields,warnings:[],checkboxRequests:[],serviceLines:[]};
+  return {...organized,fields,warnings:[],checkboxRequests:allFields?result.checkboxRequests:[],serviceLines:allFields?result.serviceLines:[]};
 }
 
 export function tesseractLayoutTokens(data){
-  return getLines(data?.blocks).map(line=>({text:line.text,confidence:line.confidence||0,bbox:line.bbox}));
+  return getLines(data?.blocks).flatMap(line=>[
+    ...(/^(?:2PATIENT|4INSURED|25FEDERAL)/.test((line.text||'').toUpperCase().replace(/[^A-Z0-9]/g,''))
+      ?[{text:line.text,confidence:line.confidence||0,bbox:line.bbox}]:[]),...(line.words||[])]);
 }
 
 export function mergeLocatedPage(early,full){
