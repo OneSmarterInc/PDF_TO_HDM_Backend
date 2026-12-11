@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {locatePriorityFields,mergeLocatedPage,tesseractLayoutTokens} from '../ocr/early-fields.mjs';
+import {locatePriorityFields,mergeLocatedPage,tesseractLayoutTokens,completedFieldReady} from '../ocr/early-fields.mjs';
 import {visiblePages} from '../ocr/progressive-results.mjs';
 import {ReaderCoordinator} from '../ocr/reader-coordinator.mjs';
 import {publicProgress} from '../ocr/document-store.mjs';
@@ -8,6 +8,23 @@ import {publicProgress} from '../ocr/document-store.mjs';
 const page={number:1,width:720,height:864,embeddedText:'HEALTH INSURANCE CLAIM FORM 08/05'};
 const token=(text,x,y)=>({text,confidence:99,bbox:{x0:x,y0:y,x1:x+100,y1:y+5}});
 const anchors=[token('2. PATIENT NAME',60,159),token('4. INSURED NAME',410,159),token('25. FEDERAL TAX',60,709)];
+
+test('a settled page-provider failure is visible for review and survives coverage mapping',()=>{
+ const field={group:'Patient',label:'Patient name',value:'',earlyLocated:true,
+  backgroundVerification:'complete',ocrComparison:{needsReview:true,agreed:false}};
+ assert.equal(completedFieldReady(field,{source:'crop',state:'read'}),false);
+ assert.equal(completedFieldReady(field,{source:'page',state:'read'}),false);
+ field.fieldReady=completedFieldReady(field,{source:'page',state:'unavailable',error:'timeout'});
+ assert.equal(field.fieldReady,true);
+ const early={number:1,fields:[field]};
+ mergeLocatedPage(early,{number:1,fields:[{group:'Patient',label:'Patient name',value:'unchecked'}]});
+ assert.equal(early.fields[0],field);
+ const job={status:'processing',fieldSequence:true,pages:[early]};
+ assert.equal(publicProgress(job).fieldsReady,1);
+ const shown=visiblePages(job)[0].fields[0];
+ assert.equal(shown.value,'');assert.equal(shown.ocrComparison.needsReview,true);
+ assert.equal(shown.verificationPending,undefined);
+});
 
 test('populated patient and service fields queue immediately without adding empty template cells',()=>{
  const city=token('DENVER',60,216),procedure={...token('99213',233,696),bbox:{x0:233,x1:253,y0:696,y1:701}};

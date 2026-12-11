@@ -30,13 +30,20 @@ export function tesseractLayoutTokens(data){
       ?[{text:line.text,confidence:line.confidence||0,bbox:line.bbox}]:[]),...(line.words||[])]);
 }
 
+// A cached page-provider failure will not improve through another crop pass.
+// Publish the completed comparison for human review without accepting its value.
+export function completedFieldReady(field,model){
+  return !field.earlyLocated||!field.ocrComparison.needsReview||
+    (model?.source==='page'&&model.state==='unavailable');
+}
+
 export function mergeLocatedPage(early,full){
   const identity=f=>JSON.stringify([f.group,f.label]);
   const existing=new Set(early.fields.map(identity));
   // Preserve stable indexes and already published reader evidence.
   const fields=[...early.fields.map(field=>{
     const mapped=full.fields.find(f=>identity(f)===identity(field));
-    return mapped&&field.ocrComparison?.needsReview
+    return mapped&&field.ocrComparison?.needsReview&&field.fieldReady!==true
       ? {...mapped,earlyComparison:field.ocrComparison,recheckEarlyField:true} : Object.assign(field,{fieldReady:field.backgroundVerification==='complete'});
   }),...full.fields.filter(f=>!existing.has(identity(f)))];
   Object.assign(early,full,{fields});

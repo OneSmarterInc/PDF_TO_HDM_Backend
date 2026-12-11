@@ -13,6 +13,7 @@ export function publicProgress(job){
   const fields=(job.pages||[]).flatMap(page=>page.fields||[]);
     return {id,name,status,message,completed,total,pageProgress,verified,verifyTotal,pageEngines,processingPhase:job.processingPhase,fieldSequence:job.fieldSequence,
     fieldsFound:fields.length,fieldsChecked:fields.filter(f=>f.backgroundVerification==='complete').length,
+    fieldsReady:fields.filter(f=>f.fieldReady===true).length,
     fieldsAgreed:fields.filter(f=>f.backgroundVerification==='complete'&&f.ocrComparison?.agreed).length,
     previewRevision:job.previewRevision||0,partialResultsAvailable:Boolean(job.previewPages?.length||job.pages?.length)};
 }

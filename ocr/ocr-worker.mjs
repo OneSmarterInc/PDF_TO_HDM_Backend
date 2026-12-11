@@ -3,7 +3,7 @@ import {createDocumentStore,publicDocument,publicProgress} from './document-stor
 import {tesseractPreview} from './progressive-results.mjs';
 import {fieldSequenceEnabled,orderFieldTargets,fieldCompletionGate} from './field-sequence.mjs';
 import {applyThreeReaderComparison} from './accuracy.mjs';
-import {locatePriorityFields,tesseractLayoutTokens,mergeLocatedPage} from './early-fields.mjs';
+import {locatePriorityFields,tesseractLayoutTokens,mergeLocatedPage,completedFieldReady} from './early-fields.mjs';
 import {OrderedFieldWindow} from './ordered-fields.mjs';
 
 
@@ -611,7 +611,7 @@ async function processDocument(slot, job, profile) {
           applyThreeReaderComparison(field,{...rapid,independent:local.independent,
             independentAttempts:local.independentAttempts,ovis:model},job.id,crop.page,crop.index,readWithModel.readerName);
           field.backgroundVerification='complete';
-          field.fieldReady=!field.earlyLocated||!field.ocrComparison.needsReview;
+          field.fieldReady=completedFieldReady(field,model);
           field.verification={status:field.ocrComparison.needsReview?'attention':'passed',messages:[]};
           job.previewRevision++;
           job.timings.firstFieldCheckMs??=Date.now()-began;
