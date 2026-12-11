@@ -14,7 +14,7 @@ export function extractLegacy(neural,secondary,page,{readRegion,chooseReading,no
   function get(group,label,rect){
     const b=box(rect),region=[b.x0/page.width,b.y0/page.height,b.x1/page.width,b.y1/page.height];
     const a=readRegion(neural,region,page.width,page.height),c=readRegion(secondary,region,page.width,page.height);
-    if(!a.text.trim()&&!c.text.trim())return;
+    if(!a.text.trim()&&!c.text.trim()&&!(page.locatingFields&&isPriorityField(group,label)))return;
     const result=chooseReading(label,a,c);
     const f={group,label,...result,confidence:Math.round(Math.max(a.confidence,c.confidence)),sourceReadings:[a,c],rawValue:a.text,originalValue:a.text,alternatives:[a.text,c.text],bbox:b};fields.push(f);return f;
   }
@@ -45,3 +45,5 @@ export function extractLegacy(neural,secondary,page,{readRegion,chooseReading,no
   for(const [label,y,options] of checks)checkboxRequests.push({label,options:options.map(([label,x])=>({label,bbox:box([x-6,y-6,x+6,y+6])}))});
   return {fields,serviceLines,checkboxRequests,warnings:[]};
 }
+
+function isPriorityField(group,label){return group==='Patient'&&['Patient name','Date of birth','Address'].includes(label);}

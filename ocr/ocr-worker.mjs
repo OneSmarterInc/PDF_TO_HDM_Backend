@@ -2,6 +2,7 @@ import {createDocumentStore,publicDocument,publicProgress} from './document-stor
 import {tesseractPreview} from './progressive-results.mjs';
 import {fieldSequenceEnabled,orderFieldTargets,fieldCompletionGate} from './field-sequence.mjs';
 import {applyThreeReaderComparison} from './accuracy.mjs';
+import {locatePriorityFields,tesseractLayoutTokens,mergeLocatedPage} from './early-fields.mjs';
 
 
 import 'dotenv/config';
@@ -188,6 +189,7 @@ function childTimings(profile, stdout) {
 }
 
 async function processDocument(slot, job, profile) {
+    let fieldWorker;
     const signal = slot.controller.signal;
     const processingBegan = now();
     let step = now();
@@ -196,7 +198,7 @@ async function processDocument(slot, job, profile) {
       const started = now();
       const output = category === 'tesseractPage'
         ? slot.worker.recognize(file, {}, {text:true,blocks:true})
-        : slot.worker.recognize(file);
+        : (fieldWorker||slot.worker).recognize(file);
       const pending = abortable(output, tesseractSignal);
       if (!profile) return pending;
       profile[category + 'Calls'] = (profile[category + 'Calls'] ?? 0) + 1;
@@ -246,7 +248,7 @@ async function processDocument(slot, job, profile) {
       const pageReadings = new Map();
       const acceptedPageReadings = [];
       if (requireApi && !readWithModel) throw Object.assign(new Error('OCR API provider required'), {code:'ocr_provider_required'});
-      const streaming = !fieldSequence&&(Boolean(coordinator)||(streamApiVerification && readWithModel?.isExternal));
+      const streaming = Boolean(coordinator)||(streamApiVerification && readWithModel?.isExternal);
       const readerParallelism = readWithModel?.isExternal ? apiParallelism : modelParallelism;
       const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
       signal.throwIfAborted();
@@ -289,7 +291,8 @@ async function processDocument(slot, job, profile) {
 
       job.total = pages.length;
 
-      job.message='Reading pages with both OCR engines…';
+      job.processingPhase='locating';
+      job.message='Locating fields — no fields verified yet…';
       failureStage='page_ocr';
 
       // Instruction pages already display the embedded text and have no claim
@@ -429,6 +432,7 @@ async function processDocument(slot, job, profile) {
       void pagesFinished.catch(()=>{});
       if(!streaming)await pagesFinished;
       const pending=[];
+      const earlyBatches=new Map();
       const selectiveCloseups = !readWithModel && process.env.OCR_SELECTIVE_CLOSEUPS === '1';
       let verificationStarted;
       let verificationWallStarted;
@@ -442,6 +446,35 @@ async function processDocument(slot, job, profile) {
       } : undefined;
       if (profile) profile.pageReconciliationMs = 0;
       for(const page of pages){
+        let early;
+        if(fieldSequence&&!isClaimInstructionPage(page.embeddedText)){
+          early=locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true});
+          if(!early){
+            const candidates=[
+              neuralReady.get(page.number).promise.then(async()=>{
+                const tokens=JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
+                return locatePriorityFields(page,tokens,page.embeddedText||tokens.map(t=>t.text).join('\n'));
+              }),
+              tessReady.get(page.number).promise.then(data=>locatePriorityFields(page,tesseractLayoutTokens(data),data?.text)),
+            ].map(p=>p.then(value=>{if(!value)throw Error('Layout not ready');return value;}));
+            early=await abortable(Promise.any(candidates).catch(()=>null),readySignal);
+          }
+          if(early){
+            // Dedicated crop worker avoids queuing behind full-page Tesseract.
+            fieldWorker??=await createWorker('eng',1,{cachePath:path.join(root,'models'),cacheMethod:'readOnly',langPath:path.join(root,'models'),gzip:false});
+            job.pages.push(early);job.previewRevision++;
+            const fields=early.fields.map((f,index)=>({page:page.number,index,label:f.label,bbox:f.bbox,ovis:'single',parallelReaders:true,waitForComparison:true}));
+            pending.push(...fields);coordinator?.register(fields);job.verifyTotal=pending.length;
+            job.processingPhase='verifying';
+            const finished=Promise.withResolvers();earlyBatches.set(page.number,finished);
+            yield fields;
+            // The generator can be prefetched: wait for publication before
+            // merging later layout evidence into the same stable field indexes.
+            await abortable(finished.promise,readySignal);
+            earlyBatches.delete(page.number);
+            if(fields.some(f=>early.fields[f.index].backgroundVerification!=='complete'))throw Error('Early field verification did not finish');
+          }
+        }
         const [,pageData]=await abortable(Promise.all([neuralReady.get(page.number).promise,tessReady.get(page.number).promise]),readySignal);
         let data=pageData;
         let neural;
@@ -454,7 +487,7 @@ async function processDocument(slot, job, profile) {
         }
 
         step = now();
-        const organized = organize(data,page);
+        let organized = organize(data,page);
         record(profile, 'fieldOrganizationMs', step);
 
         step = now();
@@ -470,15 +503,18 @@ async function processDocument(slot, job, profile) {
             now() - step - (profile.pageReconciliationMs - beforeReconciliation);
         }
 
-        job.pages.push(organized);
+        if(early)organized=mergeLocatedPage(early,organized);
+        else job.pages.push(organized);
         job.previewRevision++;
 
         job.completed = page.number;
         let fields=organized.fields.flatMap((field,index)=>
-          selectiveCloseups && canSkipFieldCloseup(field) ? [] :
+          field.backgroundVerification==='complete'||selectiveCloseups && canSkipFieldCloseup(field) ? [] :
           [{page:page.number,index,label:field.label,bbox:field.bbox,...(readWithModel?{ovis:modelMode}:{}),...(coordinator?{parallelReaders:true}:{})}]);
         if(fieldSequence)fields=orderFieldTargets(fields,organized).map(field=>({...field,ovis:'single',waitForComparison:true}));
-        coordinator?.register(fields);
+        const retries=fields.filter(f=>organized.fields[f.index].recheckEarlyField);
+        coordinator?.retryFields(retries);
+        coordinator?.register(fields.filter(f=>!organized.fields[f.index].recheckEarlyField));
         if(pageFirst && fields.length){
           job.message='Comparing the two page OCR readings with the API page reading…';
           const started=now();
@@ -512,7 +548,10 @@ async function processDocument(slot, job, profile) {
             return false;
           });
         }
-        pending.push(...fields);
+        for(const field of fields){
+          const index=pending.findIndex(f=>f.page===field.page&&f.index===field.index);
+          if(index<0)pending.push(field);else pending[index]=field;
+        }
         job.verifyTotal=pending.length;
         if(profile)profile.cropFieldsRequested=pending.length;
         yield fields;
@@ -550,6 +589,8 @@ async function processDocument(slot, job, profile) {
           field.backgroundVerification='complete';
           field.verification={status:field.ocrComparison.needsReview?'attention':'passed',messages:[]};
           job.previewRevision++;
+          job.timings.firstFieldCheckMs??=Date.now()-began;
+          if(field.value&&!field.ocrComparison.needsReview)job.timings.firstVerifiedValueMs??=Date.now()-began;
           if(fieldSequence){
             sequenceEvent('published',crop);
             if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
@@ -610,14 +651,15 @@ async function processDocument(slot, job, profile) {
           signal.throwIfAborted();
 
           // Keep the retained Tesseract worker's page-before-crop order and parameters.
-          await tesseractTask;
+          if(!fieldWorker)await tesseractTask;
           sequenceEvent('tesseract_started',reading);
-          if(coordinator&&tesseractFailed)throw Error('Tesseract page reader unavailable');
+          if(coordinator&&tesseractFailed&&!fieldWorker)throw Error('Tesseract page reader unavailable');
+          const cropWorker=fieldWorker||slot.worker;
           const page = job.pages.find(p=>p.number===reading.page);
           const field = page?.fields[reading.index];
           const hospitalState = field?.label === 'State' && needsHospitalCropRetry(page,field);
           let parametersStarted = now();
-          await abortable(slot.worker.setParameters({tessedit_pageseg_mode:reading.single&&!hospitalState?'7':'6',preserve_interword_spaces:'1'}),tesseractSignal);
+          await abortable(cropWorker.setParameters({tessedit_pageseg_mode:reading.single&&!hospitalState?'7':'6',preserve_interword_spaces:'1'}),tesseractSignal);
           record(profile, 'tesseractCropParametersMs', parametersStarted);
 
           const tesseractStarted=performance.now();
@@ -627,7 +669,7 @@ async function processDocument(slot, job, profile) {
           const needsMoreEvidence = data.confidence<90 || (hospitalState && !normalizeReading(field.label,data.text));
           if(reading.single&&needsMoreEvidence){
             parametersStarted = now();
-            await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'8'}),tesseractSignal);
+            await abortable(cropWorker.setParameters({tessedit_pageseg_mode:'8'}),tesseractSignal);
             record(profile, 'tesseractCropRetryParametersMs', parametersStarted);
             const retry=await recognize(path.join(job.dir,reading.cropFile),'tesseractCropRetry');
             reading.independentAttempts=[reading.independent,{text:retry.data.text,confidence:retry.data.confidence}];
@@ -639,7 +681,7 @@ async function processDocument(slot, job, profile) {
             reading.independentAttempts??=[reading.independent];
             for(const mode of ['7','8']){
               parametersStarted = now();
-              await abortable(slot.worker.setParameters({tessedit_pageseg_mode:mode}),tesseractSignal);
+              await abortable(cropWorker.setParameters({tessedit_pageseg_mode:mode}),tesseractSignal);
               record(profile, 'tesseractCropRetryParametersMs', parametersStarted);
               const retry=await recognize(path.join(job.dir,reading.smallCropFile),'tesseractCropRetry');
               const candidate={text:retry.data.text,confidence:retry.data.confidence};reading.independentAttempts.push(candidate);
@@ -671,6 +713,14 @@ async function processDocument(slot, job, profile) {
         try {
           await stream(streaming ? preparePages : batches, parallelism, async (fields, emit, pageSignal) => {
             const produce=async()=>{
+            for(const field of fields){
+              if(!job.pages.find(p=>p.number===field.page).fields[field.index].recheckEarlyField)continue;
+              const key=cropKey(field);
+              rapidReadings.delete(key);ovisReadings.delete(key);
+              const old=readings.findIndex(r=>cropKey(r)===key);
+              if(old>=0)readings.splice(old,1);
+            }
+            job.processingPhase='verifying';
             if(verificationStarted===undefined)job.message='Zooming in and checking each field against two close-up readings…';
             verificationStarted??=now();
             verificationWallStarted??=Date.now();
@@ -747,8 +797,10 @@ async function processDocument(slot, job, profile) {
               throw Error('Incomplete field verification stream');
             }
             };
-            if(coordinator)await coordinator.run('rapidocr',produce);
-            else await produce();
+            try{
+              if(coordinator)await coordinator.run('rapidocr',produce);
+              else await produce();
+            }finally{earlyBatches.get(fields[0].page)?.resolve();}
           }, reading => consumer.push(reading));
         } catch (error) {
           verificationError = error;
@@ -825,6 +877,7 @@ async function processDocument(slot, job, profile) {
       step = now();
 
       if(coordinator){coordinator.diagnostics.phase='checkboxes';coordinator.diagnostics.checkboxes='running';}
+      job.processingPhase='finalizing';
       const checkRequests=job.pages.flatMap(p=>(p.checkboxRequests||[]).map(r=>({...r,page:p.number})));
 
       if(checkRequests.length){
@@ -869,6 +922,7 @@ async function processDocument(slot, job, profile) {
       }
 
     } finally {
+      await fieldWorker?.terminate().catch(()=>{});
 
       if (signal.aborted || job.status === 'error') await releaseEngine(slot);
       if (!job.cancelled) {

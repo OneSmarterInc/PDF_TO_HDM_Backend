@@ -78,6 +78,20 @@ export class ReaderCoordinator {
   }
   finally{this.active.delete(task);this.lastEnded.set(reader,this.clock());}
  }
+ retryFields(fields){
+  if(this.closed||this.finalizing)throw Error('Reader collection already closed');
+  for(const field of fields){
+   const key=field.page+':'+field.index,entry=this.fields.get(key);
+   if(!entry)throw Error('Cannot retry an unregistered field');
+   for(const [reader,outcome] of Object.entries(entry)){
+    const state=this.diagnostics.readers[reader];
+    if(outcome?.state==='read'||(outcome?.state===undefined&&typeof outcome?.text==='string'))state.successfulFields--;
+    else state.failedFields--;
+    state.retryCount++;
+   }
+   this.fields.set(key,{});
+  }
+ }
  register(fields){
   if(this.closed)throw Error('Reader collection already closed');
   for(const field of fields){

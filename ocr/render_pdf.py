@@ -1,4 +1,4 @@
-import sys, json, pathlib, os, time
+import sys, json, pathlib, os, time, re
 from contextlib import ExitStack, closing
 import pypdfium2 as pdfium
 import cv2
@@ -55,8 +55,25 @@ with pdfium.PdfDocument(source) as pdf:
             started = clock()
             with closing(page.get_textpage()) as textpage:
                 text = textpage.get_text_range()
+                # PDF text is used only to locate printed headings. All published
+                # values still come from three independent image readers.
+                layout_tokens = []
+                if not rotation:
+                    for rect_index in range(textpage.count_rects()):
+                        left, bottom, right, top = textpage.get_rect(rect_index)
+                        if top-bottom > height*.03:
+                            continue
+                        label = textpage.get_text_bounded(left, bottom, right, top).strip().splitlines()
+                        label = label[0] if label else ''
+                        key = re.sub('[^A-Z0-9]', '', label.upper())
+                        if key.startswith(('2PATIENT', '4INSURED', '25FEDERAL')):
+                            layout_tokens.append({'text': label, 'confidence': 100,
+                                'bbox': {'x0': left * image.width / width,
+                                         'x1': right * image.width / width,
+                                         'y0': (height-top) * image.height / height,
+                                         'y1': (height-bottom) * image.height / height}})
             timings['pdfInspectionMs'] += (clock()-started)*1000
-            pages.append({'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation})
+            pages.append({'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation,'layoutTokens':layout_tokens})
 (folder / 'pages.json').write_text(json.dumps(pages), encoding='utf-8')
 if os.getenv('OCR_PROFILE') == '1':
     print('OCR_CHILD_TIMING:'+json.dumps(timings), flush=True)

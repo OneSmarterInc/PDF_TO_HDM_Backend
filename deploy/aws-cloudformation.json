@@ -37,7 +37,7 @@
     },
     "TaskCpu": {
       "Type": "String",
-      "Default": "2048",
+      "Default": "4096",
       "Description": "Fargate task CPU units. Choose a supported CPU and memory combination."
     },
     "TaskMemory": {
@@ -490,7 +490,19 @@
               },
               {
                 "Name": "OCR_FIELD_PROCESSES",
-                "Value": "2"
+                "Value": "1"
+              },
+              {
+                "Name": "OCR_FIELD_SEQUENCE",
+                "Value": "1"
+              },
+              {
+                "Name": "OCR_PERSISTENT_WORKERS",
+                "Value": "1"
+              },
+              {
+                "Name": "OCR_LIMIT_OPENCV_THREADS",
+                "Value": "1"
               },
               {
                 "Fn::If": [

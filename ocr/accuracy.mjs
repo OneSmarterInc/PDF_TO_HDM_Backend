@@ -340,7 +340,7 @@ export function extractAccurate(neural,tesseract,page,selectReading=chooseReadin
   }
   function extract(group,label,originalBox){
     const box=transform(originalBox);const a=readRegion(neural,box,page.width,page.height),b=readRegion(secondary,box,page.width,page.height);
-    if(!a.text.trim()&&!b.text.trim()&&!['Release of information','Assignment of benefits'].includes(label))return null;
+    if(!a.text.trim()&&!b.text.trim()&&!['Release of information','Assignment of benefits'].includes(label)&&!(page.locatingFields&&group==='Patient'&&['Patient name','Date of birth','Address'].includes(label)))return null;
     const chosen=selectReading(label,a,b);
     const f={group,label,...chosen,[pageEngineReadings]:[a,b],confidence:Math.round(Math.max(a.confidence,b.confidence)),rawValue:a.text,originalValue:a.text,alternatives:[a.text,b.text],bbox:{x0:box[0]*page.width,y0:box[1]*page.height,x1:box[2]*page.width,y1:box[3]*page.height}};
     fields.push(f);return f;
