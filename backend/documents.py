@@ -1,3 +1,4 @@
+from copy import deepcopy
 import hashlib
 import json
 import re
@@ -52,8 +53,9 @@ def list_documents(request, owner_id):
     return JsonResponse({'rows': rows, 'total': total, 'page': page, 'size': size})
 
 def document(row):
-    data=decoded(row['result'])
+    data=deepcopy(decoded(row['result']))
     data.pop('readerCheckpoint', None)
+    data.pop('fieldCorrections', None)
     data.update(id=str(row['id']),name=row['name'],sha256=row['sha256'],status=row['status'],version=row['version'])
     if row.get('batch_id'):
         data['batch_id'] = str(row['batch_id'])
@@ -231,7 +233,12 @@ def documents(request,actor,suffix=''):
                 path+='?progress=1'
             state=worker.call(path)
             if state.get('active'):
-                return JsonResponse({**state['document'], 'created_at': row['created_at'], 'batch_id': row['batch_id']})
+                live=state['document']
+                if 'pages' in live:
+                    merge_field_corrections(live,decoded(row['result']).get('fieldCorrections',{}))
+                live['version']=row['version']
+                live['previewRevision']=str(live.get('previewRevision',0))+':'+str(row['version'])
+                return JsonResponse({**live, 'created_at': row['created_at'], 'batch_id': row['batch_id']})
             # Processing may have completed between the database and worker reads.
             row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']]) or row
         except ApiError: pass
@@ -283,6 +290,18 @@ def apply_correction(doc,change):
     return field
 
 
+def merge_field_corrections(doc, corrections):
+    for saved in corrections.values():
+        pi, fi, field = saved['page'], saved['index'], saved['field']
+        try: target=doc['pages'][pi]['fields'][fi]
+        except (KeyError, IndexError): raise ApiError(409, 'Saved field is not available yet. Retry shortly.')
+        if (target['group'],target['label']) != (field['group'],field['label']):
+            raise ApiError(409, 'Saved field identity changed. Reload before editing.')
+        apply_correction(doc,{'page':pi,'field':fi,'value':field.get('value','')})
+        doc['pages'][pi]['fields'][fi]=field
+    return doc
+
+
 def correct(request,actor,job_id):
     payload = read_json(request, 16*1024*1024)
     batch = 'changes' in payload
@@ -295,16 +314,36 @@ def correct(request,actor,job_id):
     with transaction.atomic():
         row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s FOR UPDATE',[job_id,actor['id']])
         if not row: raise ApiError(404,'Document not found.')
-        if row['status']!='complete': raise ApiError(409,'Wait for processing to finish.')
+        if row['status'] not in ('complete','processing'): raise ApiError(409,'This document is not editable.')
         if 'version' in payload and payload['version']!=row['version']:
             raise ApiError(409,'This document changed in another tab. Reload before editing.')
+        stored=decoded(row['result'])
+        corrections=stored.get('fieldCorrections',{})
         doc = document(row)
+        processing=row['status']=='processing'
+        if processing:
+            if type(payload.get('version')) is not int:
+                raise ApiError(400,'Send the current document version.')
+            state=worker.call('/jobs/'+str(job_id))
+            doc=state.get('document',{})
+            if not state.get('active') or not doc.get('fieldSequence') or doc.get('status')!='processing':
+                raise ApiError(409,'Results are being saved. Retry shortly.')
+            merge_field_corrections(doc,corrections)
         fields = []
         seen = set()
         for change in changes:
             if batch and (not isinstance(change,dict) or set(change) != {'page','field','value'}):
                 raise ApiError(400, 'Invalid correction.')
+            if processing:
+                pi,fi=change.get('page'),change.get('field')
+                if type(pi) is not int or type(fi) is not int or pi<0 or fi<0:
+                    raise ApiError(400,'Invalid correction.')
+                try: ready=doc['pages'][pi]['fields'][fi].get('fieldReady') is True
+                except (KeyError,IndexError): ready=False
+                if not ready: raise ApiError(409,'This field is still being checked.')
             field = apply_correction(doc,change)
+            if processing:
+                corrections[str(change['page'])+':'+str(change['field'])]={'page':change['page'],'index':change['field'],'field':field}
             target = (change['page'],change['field'])
             if target in seen:
                 raise ApiError(400, 'Each field can be edited once per save.')
@@ -312,7 +351,7 @@ def correct(request,actor,job_id):
             fields.append({'page':target[0]+1,'field':field['label']})
         doc=worker.call('/verify','POST',doc)
         version=row['version']+1; doc['version']=version
-        query('UPDATE documents SET result=%s,version=%s,updated_at=now() WHERE id=%s',[encoded(doc),version,job_id])
+        query('UPDATE documents SET result=%s,version=%s,updated_at=now() WHERE id=%s',[encoded({**doc,**({'fieldCorrections':corrections} if processing else {}),**({'readerCheckpoint':stored['readerCheckpoint']} if processing and 'readerCheckpoint' in stored else {})}),version,job_id])
         action = 'document_field_confirmed' if payload.get('confirm') or 'acceptReading' in payload else 'document_updated'
         metadata = {'count':len(fields),'fields':fields} if batch else fields[0]
         if 'acceptReading' in payload: metadata['acceptedReading']=payload['acceptReading']

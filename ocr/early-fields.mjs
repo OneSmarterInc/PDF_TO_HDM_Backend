@@ -37,7 +37,7 @@ export function mergeLocatedPage(early,full){
   const fields=[...early.fields.map(field=>{
     const mapped=full.fields.find(f=>identity(f)===identity(field));
     return mapped&&field.ocrComparison?.needsReview
-      ? {...mapped,earlyComparison:field.ocrComparison,recheckEarlyField:true} : field;
+      ? {...mapped,earlyComparison:field.ocrComparison,recheckEarlyField:true} : Object.assign(field,{fieldReady:field.backgroundVerification==='complete'});
   }),...full.fields.filter(f=>!existing.has(identity(f)))];
   Object.assign(early,full,{fields});
   return early;

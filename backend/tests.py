@@ -323,3 +323,36 @@ class AcceptOcrReadingContracts(SimpleTestCase):
             with self.subTest(change=change), self.assertRaises(security.ApiError):
                 documents.apply_correction(doc,change)
         self.assertEqual(doc['pages'][0]['fields'][0]['value'],'')
+
+
+class ProcessingCorrectionContracts(SimpleTestCase):
+    def test_completed_field_can_be_saved_during_processing_without_losing_checkpoints(self):
+        owner={'id':uuid.uuid4()}; job_id=uuid.uuid4()
+        field={'group':'Patient','label':'Patient name','value':'OCR NAME','fieldReady':True}
+        row={'id':job_id,'name':'test.pdf','sha256':'a'*64,'version':2,'status':'processing',
+             'result':{'readerCheckpoint':{'key':{'state':'read','text':'evidence'}}}}
+        live={'status':'processing','fieldSequence':True,'pages':[{'number':1,'fields':[field]}]}
+        request=RequestFactory().patch('/api/documents/'+str(job_id),{'page':0,'field':0,'value':'USER NAME','version':2},content_type='application/json')
+        def call(path,*args):
+            if path.startswith('/jobs/'): return {'active':True,'document':live}
+            return {**args[1],'verification':{}}
+        with patch.object(documents.transaction,'atomic',side_effect=nullcontext), patch.object(documents,'one',return_value=row), patch.object(documents.worker,'call',side_effect=call), patch.object(documents,'query') as write, patch.object(documents,'audit'):
+            result=json.loads(documents.correct(request,owner,str(job_id)).content)
+        saved=documents.decoded(write.call_args.args[1][0])
+        self.assertEqual(result['version'],3)
+        self.assertEqual(saved['fieldCorrections']['0:0']['field']['value'],'USER NAME')
+        self.assertEqual(saved['readerCheckpoint'],row['result']['readerCheckpoint'])
+        self.assertNotIn('fieldCorrections',result)
+        later={'pages':[{'fields':[{'group':'Patient','label':'Patient name','value':'LATE OCR'}]}]}
+        documents.merge_field_corrections(later,saved['fieldCorrections'])
+        self.assertEqual(later['pages'][0]['fields'][0]['value'],'USER NAME')
+
+    def test_pending_field_and_stale_version_cannot_be_edited(self):
+        owner={'id':uuid.uuid4()}; job_id=uuid.uuid4()
+        row={'id':job_id,'name':'test.pdf','sha256':'a'*64,'version':2,'status':'processing','result':{}}
+        live={'status':'processing','fieldSequence':True,'pages':[{'fields':[{'group':'Patient','label':'Name','fieldReady':False}]}]}
+        for version in [1,2]:
+            request=RequestFactory().patch('/api/documents/'+str(job_id),{'page':0,'field':0,'value':'USER','version':version},content_type='application/json')
+            with patch.object(documents.transaction,'atomic',side_effect=nullcontext), patch.object(documents,'one',return_value=row), patch.object(documents.worker,'call',return_value={'active':True,'document':live}), patch.object(documents,'query') as write:
+                with self.assertRaises(security.ApiError) as error: documents.correct(request,owner,str(job_id))
+                self.assertEqual(error.exception.status,409);write.assert_not_called()

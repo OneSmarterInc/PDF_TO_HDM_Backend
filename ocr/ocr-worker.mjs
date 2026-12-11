@@ -1,3 +1,4 @@
+import {createPageFieldReader} from './page-field-reader.mjs';
 import {createDocumentStore,publicDocument,publicProgress} from './document-store.mjs';
 import {tesseractPreview} from './progressive-results.mjs';
 import {fieldSequenceEnabled,orderFieldTargets,fieldCompletionGate} from './field-sequence.mjs';
@@ -248,7 +249,8 @@ async function processDocument(slot, job, profile) {
       const readWithModel = await readerPreferences.readerFor(job.ownerId, perProviderLimits);
       if(fieldSequence&&!readWithModel?.isExternal)throw Object.assign(new Error('Field sequence requires an API reader'),{code:'ocr_provider_required'});
       const pageFirst = !fieldSequence&&pageFirstVerification(readWithModel,process.env);
-      if(profile)profile.apiVerificationMode=fieldSequence?'field-sequence':pageFirst?'page-first':'field-crops';
+      const sequencePageFirst=fieldSequence&&pageFirstVerification(readWithModel,process.env);
+      if(profile)profile.apiVerificationMode=sequencePageFirst?'page-first-field-sequence':fieldSequence?'field-sequence':pageFirst?'page-first':'field-crops';
       const pageReadings = new Map();
       const acceptedPageReadings = [];
       if (requireApi && !readWithModel) throw Object.assign(new Error('OCR API provider required'), {code:'ocr_provider_required'});
@@ -263,10 +265,15 @@ async function processDocument(slot, job, profile) {
       const rendered = await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:renderTimeoutMs,windowsHide:true,maxBuffer:1024*1024});
 
       record(profile, 'renderProcessMs', step);
+      job.timings.pdfRenderMs=Math.round(now()-step);
       if (profile) profile.previewScratchReadyAtMs = Date.now();
       childTimings(profile, rendered.stdout);
       const pages = JSON.parse(await fs.readFile(path.join(job.dir,'pages.json'),'utf8'));
+      job.message='Saving page previews…';
+      step=now();
       await store.publishPreviews(job,pages);
+      job.timings.previewPublishMs=Math.round(now()-step);
+      record(profile,'previewPublishMs',step);
       job.previewPages=[];job.previewRevision=0;
 
       timed('renderMs');
@@ -467,6 +474,7 @@ async function processDocument(slot, job, profile) {
           }
           if(early){
             locatedPages.set(page.number,early);
+            for(const field of early.fields)field.earlyLocated=true;
             // Dedicated crop worker avoids queuing behind full-page Tesseract.
             fieldWorker??=await createWorker('eng',1,{cachePath:path.join(root,'models'),cacheMethod:'readOnly',langPath:path.join(root,'models'),gzip:false});
             job.pages.push(early);job.previewRevision++;
@@ -550,6 +558,7 @@ async function processDocument(slot, job, profile) {
             const field=organized.fields[target.index];
             applyThreeReaderComparison(field,reading,job.id,page.number,target.index,readWithModel.readerName);
             field.backgroundVerification='complete';
+            field.fieldReady=!field.earlyLocated||!field.ocrComparison.needsReview;
             field.verification={status:field.ocrComparison.needsReview?'attention':'passed',messages:[]};
             job.previewRevision++;
             coordinator?.field('rapidocr',target,typeof reading.text==='string'?reading:undefined);
@@ -587,6 +596,8 @@ async function processDocument(slot, job, profile) {
         let ovisCompleted=0;
         const cropKey=({page,index})=>page+':'+index;
         let sequenceWindow;
+        const localReady=new Map();
+        const localResult=crop=>{const key=cropKey(crop),rapid=rapidReadings.get(key),local=readings.find(r=>cropKey(r)===key);return rapid&&local?{...rapid,independent:local.independent,independentAttempts:local.independentAttempts}:null;};
         const publishOneField=crop=>{
           if(!readWithModel)return false;
           const key=cropKey(crop);
@@ -600,6 +611,7 @@ async function processDocument(slot, job, profile) {
           applyThreeReaderComparison(field,{...rapid,independent:local.independent,
             independentAttempts:local.independentAttempts,ovis:model},job.id,crop.page,crop.index,readWithModel.readerName);
           field.backgroundVerification='complete';
+          field.fieldReady=!field.earlyLocated||!field.ocrComparison.needsReview;
           field.verification={status:field.ocrComparison.needsReview?'attention':'passed',messages:[]};
           job.previewRevision++;
           job.timings.firstFieldCheckMs??=Date.now()-began;
@@ -612,6 +624,7 @@ async function processDocument(slot, job, profile) {
           return true;
         };
         const publishField=crop=>{
+          if(localResult(crop))localReady.get(cropKey(crop))?.();
           if(!sequenceWindow){publishOneField(crop);return;}
           sequenceWindow.drain(publishOneField);
           const active=sequenceWindow.active;
@@ -625,7 +638,7 @@ async function processDocument(slot, job, profile) {
         };
         const profileRequest=profile ? request=>ovisRequests.push(request) : undefined;
         const cropLabel=crop=>job.pages.find(page=>page.number===crop.page).fields[crop.index].label;
-        const readOne=async crop=>{
+        const readCrop=async crop=>{
           const perform=()=>traceStage('model',()=>readWithModel(path.join(job.dir,crop.file),cropLabel(crop),signal,profile ? request=>profileRequest({...request,readyWaitMs:request.start-crop.readyAt}) : undefined));
           if(!coordinator)return perform();
           const bytes=await fs.readFile(path.join(job.dir,crop.file)).catch(()=>null);
@@ -643,6 +656,22 @@ async function processDocument(slot, job, profile) {
           }
           return result;
         };
+        const readOne=sequencePageFirst?createPageFieldReader({
+          getPage:number=>job.pages.find(page=>page.number===number),
+          readPage:async(number,targets)=>{
+            coordinator.diagnostics.readers.ai.requestCount++;
+            if(profile)profile.apiPageRequests=(profile.apiPageRequests||0)+1;
+            return await coordinator.run('ai',()=>traceStage('model',()=>readWithModel.page(
+              path.join(job.dir,`page-${number}.png`),targets,signal,profileRequest)))
+              ||Object.fromEntries(targets.map(target=>[target.id,{state:'unavailable',error:'request_failed'}]));
+          },
+          readCrop,
+          localReading:async crop=>{
+            if(!localResult(crop))await abortable(new Promise(resolve=>localReady.set(cropKey(crop),resolve)),signal);
+            return localResult(crop);
+          },
+          agrees:(field,reading,model)=>pageReadingsAgree(field,{...reading,ovis:model},readWithModel.readerName),
+        }):readCrop;
         const saveModelReading=(crop,result)=>{
           if(ovisReadings.has(cropKey(crop)))throw Error('Duplicate model field response');
           coordinator?.field('ai',crop,result);
@@ -739,7 +768,7 @@ async function processDocument(slot, job, profile) {
             for(const field of fields){
               if(!job.pages.find(p=>p.number===field.page).fields[field.index].recheckEarlyField)continue;
               const key=cropKey(field);
-              rapidReadings.delete(key);ovisReadings.delete(key);
+              rapidReadings.delete(key);ovisReadings.delete(key);localReady.delete(key);
               const old=readings.findIndex(r=>cropKey(r)===key);
               if(old>=0)readings.splice(old,1);
             }

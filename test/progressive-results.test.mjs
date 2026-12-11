@@ -34,3 +34,13 @@ test('Tesseract-only previews never claim corroboration',()=>{
   assert.equal(field.ocrComparison,undefined);assert.equal(field.sourceReadings,undefined);
  }
 });
+
+
+test('an early dispute remains hidden until its required recheck completes',()=>{
+ const field={group:'Patient',label:'Patient name',value:'',backgroundVerification:'complete',fieldReady:false,ocrComparison:{needsReview:true}};
+ const job={status:'processing',fieldSequence:true,pages:[{number:1,fields:[field]}]};
+ assert.equal(visiblePages(job)[0].fields[0].verificationPending,true);
+ field.fieldReady=true;
+ assert.equal(visiblePages(job)[0].fields[0].verificationPending,undefined);
+ assert.equal(visiblePages(job)[0].fields[0].ocrComparison.needsReview,true);
+});

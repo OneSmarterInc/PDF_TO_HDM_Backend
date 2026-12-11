@@ -497,6 +497,10 @@
                 "Value": "1"
               },
               {
+                "Name": "OCR_PAGE_FIRST",
+                "Value": "1"
+              },
+              {
                 "Name": "OCR_PERSISTENT_WORKERS",
                 "Value": "1"
               },

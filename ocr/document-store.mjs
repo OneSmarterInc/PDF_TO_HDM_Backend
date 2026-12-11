@@ -1,3 +1,5 @@
+import {mergeFieldCorrections} from './field-corrections.mjs';
+import {verifyDocument} from './auto-verify.mjs';
 import fs from 'node:fs/promises';import path from 'node:path';
 import {visiblePages} from './progressive-results.mjs';
 import {transaction} from '../db/index.mjs';import {audit,HttpError} from '../security.mjs';
@@ -5,7 +7,7 @@ const stamp = profile => profile ? performance.now() : 0;
 function duration(profile, key, started){
   if (profile) profile[key] = (profile[key] ?? 0) + performance.now() - started;
 }
-export function publicDocument(job){const {dir,ownerId,created,persisting,readerCheckpoint,previewPages,...data}=job;return {...data,pages:visiblePages(job)};}
+export function publicDocument(job){const {dir,ownerId,created,persisting,readerCheckpoint,fieldCorrections,previewPages,...data}=job;return {...data,pages:visiblePages(job)};}
 export function publicProgress(job){
   const {id,name,status,message,completed,total,pageProgress,verified,verifyTotal,pageEngines}=job;
   const fields=(job.pages||[]).flatMap(page=>page.fields||[]);
@@ -47,21 +49,28 @@ export function createDocumentStore(pool,runtime){
  }
  async function checkpoint(job,key,reading){
   if(job.pipelineMode!=='parallel-three-reader'||!/^[a-f0-9]{64}$/.test(key)||reading?.state!=='read')throw Error('Invalid OCR checkpoint');
-  const result=await pool.query("UPDATE documents SET result=jsonb_set(result,'{readerCheckpoint}',COALESCE(result->'readerCheckpoint','{}'::jsonb)||jsonb_build_object($4::text,$5::jsonb),true) WHERE id=$1 AND owner_id=$2 AND status='processing' AND version=$3",
-   [job.id,job.ownerId,job.version||0,key,JSON.stringify(reading)]);
+  const result=await pool.query("UPDATE documents SET result=jsonb_set(result,'{readerCheckpoint}',COALESCE(result->'readerCheckpoint','{}'::jsonb)||jsonb_build_object($3::text,$4::jsonb),true) WHERE id=$1 AND owner_id=$2 AND status='processing'",
+   [job.id,job.ownerId,key,JSON.stringify(reading)]);
   if(result.rowCount!==1)throw Error('OCR checkpoint could not be saved');
   job.readerCheckpoint??={};job.readerCheckpoint[key]=reading;
  }
  async function save(job,actor,action,metadata={},ctx={},assets=false,profile){
   const started=stamp(profile);
   const files=assets?(await fs.readdir(job.dir)).filter(n=>/^page-\d+\.png$/.test(n)):[];
+  let committedVersion;
   await transaction(pool,async c=>{
+   const current=(await c.query('SELECT result,version FROM documents WHERE id=$1 AND owner_id=$2 FOR UPDATE',[job.id,job.ownerId])).rows[0];
+   if(!current)throw new HttpError(409,'Document was deleted.');
+   const corrections=current.result?.fieldCorrections||{};
    let step=stamp(profile);
    const stored={...publicDocument(job),...(job.status!=='complete'&&job.readerCheckpoint?{readerCheckpoint:job.readerCheckpoint}:{}),
     ...(job.readerDiagnostics?{readerDiagnostics:{...job.readerDiagnostics,persistence:'completed',phase:job.status==='complete'?'complete':'failed'}}:{})};
-   const updated=await c.query('UPDATE documents SET result=$1,status=$2,updated_at=now(),version=version+1 WHERE id=$3 AND owner_id=$4 AND version=$5 RETURNING version',[stored,job.status,job.id,job.ownerId,job.version||0]);
+   mergeFieldCorrections(stored,corrections);
+   if(Object.keys(corrections).length){stored.fieldCorrections=corrections;verifyDocument(stored);}
+   const updated=await c.query('UPDATE documents SET result=$1,status=$2,updated_at=now(),version=version+1 WHERE id=$3 AND owner_id=$4 AND version=$5 RETURNING version',[stored,job.status,job.id,job.ownerId,current.version]);
    duration(profile,'resultUpdateMs',step);
    if(!updated.rowCount)throw new HttpError(409,'Document changed or was deleted. Reload before saving.');
+   committedVersion=updated.rows[0].version;
    for(const name of files){
     step=stamp(profile);
     const data=await fs.readFile(path.join(job.dir,name));
@@ -76,7 +85,7 @@ export function createDocumentStore(pool,runtime){
   });
   duration(profile,'persistenceCommitMs',started);
   if(profile&&assets)profile.previewAssetsCommitted=files.length;
-  job.version=(job.version||0)+1;
+  job.version=committedVersion;
  }
  async function remove(job,actor,ctx){await transaction(pool,async c=>{const r=await c.query('DELETE FROM documents WHERE id=$1 AND owner_id=$2',[job.id,actor.id]);if(r.rowCount)await audit(c,actor,'document_deleted','documents',job.id,{status:job.status},ctx);});}
  return {create,load,markProcessing,publishPreviews,checkpoint,save,remove};

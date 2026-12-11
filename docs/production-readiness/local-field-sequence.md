@@ -8,11 +8,11 @@ Supported forms use embedded PDF coordinates or the first successful OCR layout 
 
 Python keeps the rendered page and loaded model while waiting. It does not rerender a page or restart the OCR model for every field. Gate filenames use validated page/index integers; stale gates are removed before processing and consumed once. A missing acknowledgement times out, and document cancellation terminates the processing worker.
 
-The browser shows queued fields as “Waiting for earlier fields” and the active field as “All three readers are checking this field.” No initial single-reader value appears in these pending fields. After comparison, the value is displayed or the field is marked Needs review. Editing and exports still require document completion. Checkbox detection and final document checks remain separate finishing stages.
+The browser hides pending fields and displays a background-processing banner. Each field appears after its three-reader comparison and any required full-layout reread, then permits editing and reader acceptance immediately. Saved corrections survive polling and final persistence. Whole-document export still requires completion. Checkbox detection and final document checks remain separate finishing stages.
 
 ## Local configuration
 
-`OCR_FIELD_SEQUENCE=1` is enabled in this machine's ignored backend `.env`. Restart the local backend worker to pick it up, and serve the rebuilt frontend. New jobs use the coordinated sequential-field path. Jobs already pinned to the legacy pipeline retain their prior mode. Set the flag to `0` to restore the default Gemini page-first/provisional-display behavior.
+`OCR_FIELD_SEQUENCE=1` is enabled in this machine's ignored backend `.env`. Restart the local backend worker to pick it up, and serve the rebuilt frontend. New jobs use the coordinated field path. Combine it with `OCR_PAGE_FIRST=1` to share one API page transcription across the independent OCR comparisons, rereading disputed crops only. Jobs already pinned to the legacy pipeline retain their prior mode. Set the flag to `0` to restore the default Gemini page-first/provisional-display behavior.
 
 The two-field window overlaps API waiting with the next field's local OCR. Shared provider pacing and concurrency limits still apply. No new environment variable is required. OpenCV defaults to one thread per process to limit contention; an explicit `OCR_LIMIT_OPENCV_THREADS=0` retains the opt-out.
 

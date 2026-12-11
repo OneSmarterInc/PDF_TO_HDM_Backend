@@ -21,7 +21,7 @@ export function visiblePages(job){
     const preview=pages.get(page.number);
     // Preserve the first readable value while the independent checks run.
     const fields=(page.fields||[]).map((field,index)=>{
-      if(field.backgroundVerification==='complete')return field;
+      if(field.backgroundVerification==='complete'&&field.fieldReady!==false)return field;
       if(job.fieldSequence){
         const active=job.activeField?.page===page.number&&job.activeField?.index===index;
         return {group:field.group,label:field.label,bbox:field.bbox,value:'',
