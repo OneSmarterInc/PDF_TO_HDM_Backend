@@ -1,10 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {providerConfig,providerReader} from '../ocr/api-providers.mjs';
+import {providerConfig,providerReader,pageFirstVerification} from '../ocr/api-providers.mjs';
 import {pageFieldReading,pageReadingsAgree} from '../ocr/accuracy.mjs';
 
 const image=new URL('./fixtures/legacy-A-preview.png',import.meta.url);
 const signal=new AbortController().signal;
+test('Gemini page-first selection supports an explicit crop-only rollback',()=>{
+  const gemini={providerId:'gemini',page:()=>{}};
+  assert.equal(pageFirstVerification(gemini),true);
+  assert.equal(pageFirstVerification(gemini,{OCR_PAGE_FIRST:'0'}),false);
+  assert.equal(pageFirstVerification({providerId:'claude',page:()=>{}}),false);
+  assert.equal(pageFirstVerification({providerId:'claude',page:()=>{}},{OCR_PAGE_FIRST:'1'}),true);
+  assert.equal(pageFirstVerification(null),false);
+  assert.equal(pageFirstVerification({providerId:'gemini'}),false);
+  assert.throws(()=>pageFirstVerification(gemini,{OCR_PAGE_FIRST:'yes'}));
+});
 const fields=[{id:'f0',group:'Patient',label:'Insured ID',box:[0,0,.5,.5]},
   {id:'f1',group:'Patient',label:'Insured ID',box:[.5,.5,1,1]}];
 test('one page request has distinct IDs and no OCR answer in its prompt',async()=>{
@@ -17,6 +27,8 @@ test('one page request has distinct IDs and no OCR answer in its prompt',async()
     assert.ok(!JSON.stringify(body).includes('DO-NOT-SEND'));
     return Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text:'{"f0":"00123","f1":"00987"}'}]}}]});
   }});
+  assert.equal(reader.providerId,'gemini');
+  assert.equal(pageFirstVerification(reader),true);
   const result=await reader.page(image,fields.map(f=>({...f,value:'DO-NOT-SEND'})),signal);
   assert.equal(count,1);assert.equal(result.f0.text,'00123');assert.equal(result.f1.text,'00987');
 });

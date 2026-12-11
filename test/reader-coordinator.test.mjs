@@ -7,6 +7,24 @@ import {verifyDocument} from '../ocr/auto-verify.mjs';
 const controller=()=>new AbortController();
 const field={page:1,index:0};
 
+test('page extraction can queue behind occupied crop lanes without losing its reading',async()=>{
+ const signal=controller().signal;
+ const shared=createInferenceLimiter(2,1);
+ const gate=Promise.withResolvers();
+ let active=0,peak=0;
+ const read=()=>shared(signal,async()=>{active++;peak=Math.max(peak,active);await gate.promise;active--;return 'read';});
+ const first=read(),second=read(),page=read();
+ gate.resolve();
+ assert.deepEqual(await Promise.all([first,second,page]),['read','read','read']);
+ assert.equal(peak,2);
+ const aggregate=createInferenceLimiter(2,4);
+ const capped=providerLimits({OCR_PAGE_FIRST:'1',OCR_GEMINI_CONCURRENCY:'1'},aggregate,2,2).gemini;
+ const busy=Promise.withResolvers();
+ const requests=Array.from({length:6},()=>capped(signal,async()=>{await busy.promise;return 'read';}));
+ busy.resolve();
+ assert.equal((await Promise.all(requests)).length,6);
+});
+
 test('flag is off by default, validates inputs and never overrides a pinned document mode',()=>{
  assert.equal(parallelThreeReaderEnabled({}),false);
  for(const v of ['1','true'])assert.equal(parallelThreeReaderEnabled({OCR_PARALLEL_THREE_READER_ENABLED:v}),true);

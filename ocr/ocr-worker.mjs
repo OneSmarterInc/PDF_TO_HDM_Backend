@@ -41,7 +41,7 @@ import {serialConsumer,streamFieldPages,streamReadyFieldPages} from './pipeline.
 import {verifyDocument} from './auto-verify.mjs';
 import {createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisReady} from './ovis-ocr.mjs';
 import {nextDocument} from './scheduling.mjs';
-import {defaultProviderReader,ProviderConnectionError} from './api-providers.mjs';
+import {defaultProviderReader,ProviderConnectionError,pageFirstVerification} from './api-providers.mjs';
 import {createGeminiPacing} from './gemini-pacing.mjs';
 import {createReaderPreferences} from './reader-preferences.mjs';
 import {traceStage,processingFailure} from './failure-diagnostics.mjs';
@@ -89,8 +89,9 @@ if(!Number.isInteger(apiMinInterval)||apiMinInterval<0||apiMinInterval>60000)thr
 const geminiMinInterval = Number(process.env.OCR_GEMINI_MIN_INTERVAL_MS ?? 4500);
 if(!Number.isInteger(geminiMinInterval)||geminiMinInterval<0||geminiMinInterval>60000)throw Error('OCR_GEMINI_MIN_INTERVAL_MS must be between 0 and 60000');
 const geminiPacing=createGeminiPacing(geminiMinInterval);
-const pageFirstEnabled = process.env.OCR_PAGE_FIRST === '1';
-const apiLimit = createInferenceLimiter(apiParallelism, (concurrency - 1) * apiParallelism + (pageFirstEnabled?concurrency:0), apiMinInterval);
+pageFirstVerification(null,process.env); // Validate the optional override at startup.
+const pageRequestQueueSlot = process.env.OCR_PAGE_FIRST !== '0';
+const apiLimit = createInferenceLimiter(apiParallelism, (concurrency - 1) * apiParallelism + (pageRequestQueueSlot?concurrency:0), apiMinInterval);
 const perProviderLimits=providerLimits(process.env,apiLimit,concurrency,apiParallelism);
 const modelLimit = createInferenceLimiter(modelParallelism, (concurrency - 1) * modelParallelism);
 const defaultReaderEnv = process.env.OCR_USER_API_KEY_SECRET ? {...process.env, OCR_AI_API_KEY:''} : process.env;
@@ -231,7 +232,8 @@ async function processDocument(slot, job, profile) {
       if (profile) profile.processingAtMs = Date.now();
       failureStage='preferences';
       const readWithModel = await readerPreferences.readerFor(job.ownerId, perProviderLimits);
-      const pageFirst = pageFirstEnabled && Boolean(readWithModel?.page);
+      const pageFirst = pageFirstVerification(readWithModel,process.env);
+      if(profile)profile.apiVerificationMode=pageFirst?'page-first':'field-crops';
       const pageReadings = new Map();
       const acceptedPageReadings = [];
       if (requireApi && !readWithModel) throw Object.assign(new Error('OCR API provider required'), {code:'ocr_provider_required'});

@@ -2,6 +2,8 @@
 
 11 December 2026. Implemented in the backend worker and matching React reader; not deployed to AWS by this change.
 
+Follow-up: [the live same-PDF Gemini test](page-first-progressive-results.md) qualifies the combined page-first and progressive-display flow. Gemini is now page-first by default; the opt-in statements below describe this initial progressive-display validation.
+
 ## Behavior
 
 - Each completed Tesseract page supplies a provisional, read-only field preview.

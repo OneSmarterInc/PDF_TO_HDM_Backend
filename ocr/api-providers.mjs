@@ -1,6 +1,11 @@
 import {createExternalCropReader} from './ovis-ocr.mjs';
 
 export const providerIds = ['openai', 'claude', 'gemini'];
+export function pageFirstVerification(reader,env={}) {
+  const mode=env.OCR_PAGE_FIRST;
+  if(mode!==undefined&&!['0','1'].includes(mode))throw Error('OCR_PAGE_FIRST must be 0 or 1');
+  return Boolean(reader?.page)&&(mode==='1'||(mode!=='0'&&reader.providerId==='gemini'));
+}
 export function providerConfig(id, env = {}) {
   if (!providerIds.includes(id)) return null;
   const models = {openai:env.OCR_OPENAI_MODEL || 'gpt-4.1-mini', claude:env.OCR_CLAUDE_MODEL || 'claude-sonnet-4-5', gemini:env.OCR_GEMINI_MODEL || 'gemini-3.5-flash-lite'};
@@ -44,6 +49,7 @@ export function providerTransport(provider, apiKey, fetchImpl = fetch) {
 export function providerReader(provider, apiKey, options = {}) {
   const ratePolicy=provider.id==='gemini'?options.geminiPacing?.():undefined;
   const reader=createExternalCropReader(provider, apiKey, {...options,ratePolicy,fetchImpl:providerTransport(provider,apiKey,options.fetchImpl)});
+  reader.providerId=provider.id;
   if (ratePolicy) reader.forDocument=()=>providerReader(provider,apiKey,options);
   return reader;
 }

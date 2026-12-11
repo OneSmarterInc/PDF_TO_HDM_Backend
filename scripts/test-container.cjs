@@ -26,9 +26,11 @@ if(!liveKey)fs.writeFileSync(path.join(dir,'provider-replay.mjs'),`
   const host=new URL(url).hostname;
   if(host==='127.0.0.1')return fetchLoopback(url,options);
   if(host!=='generativelanguage.googleapis.com'||options.headers['x-goog-api-key']!=='synthetic-replay-only')throw Error('Unexpected outbound test request');
-  const parts=JSON.parse(options.body).contents[0].parts;
+  const body=JSON.parse(options.body),parts=body.contents[0].parts;
   if(!parts.some(part=>part.inlineData?.mimeType==='image/png'))throw Error('Missing crop image');
-  return Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text:'{"value":null}'}]}}]});
+  const keys=body.generationConfig.responseJsonSchema.required;
+  const text=JSON.stringify(Object.fromEntries(keys.map(key=>[key,null])));
+  return Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text}]}}]});
  };
 `);
 const bootstrapEnv=writeEnv('bootstrap.env',{...common,DATABASE_URL:runtimeUrl,BOOTSTRAP_USERNAME:'container_admin',BOOTSTRAP_PASSWORD:initial});
