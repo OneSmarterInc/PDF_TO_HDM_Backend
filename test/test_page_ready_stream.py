@@ -28,6 +28,8 @@ runpy.run_path(script,run_name='__main__')
         with tempfile.TemporaryDirectory() as tmp:
             folder = pathlib.Path(tmp)
             (folder / 'pages.json').write_text(json.dumps([{'number': 1}, {'number': 2}, {'number': 3}]))
+            for number in range(1, 4):
+                (folder / f'page-{number}.png').write_bytes(bytes([number]))
             result = subprocess.run([sys.executable, '-c', launcher, str(ROOT / 'ocr/read_pages.py'), tmp],
                                     capture_output=True, text=True, check=True)
             events = [line for line in result.stdout.splitlines()
@@ -35,3 +37,10 @@ runpy.run_path(script,run_name='__main__')
             self.assertEqual(events, ['INFERENCE:1', 'NEURAL_PAGE_READY:1',
                                       'INFERENCE:3', 'NEURAL_PAGE_READY:3'])
             self.assertFalse((folder / 'neural-2.json').exists())
+
+            (folder / 'page-3.png').write_bytes((folder / 'page-1.png').read_bytes())
+            result = subprocess.run([sys.executable, '-c', launcher, str(ROOT / 'ocr/read_pages.py'), tmp],
+                                    capture_output=True, text=True, check=True)
+            self.assertNotIn('INFERENCE:3', result.stdout)
+            self.assertIn('NEURAL_PAGE_READY:3', result.stdout)
+            self.assertEqual((folder / 'neural-1.json').read_bytes(), (folder / 'neural-3.json').read_bytes())

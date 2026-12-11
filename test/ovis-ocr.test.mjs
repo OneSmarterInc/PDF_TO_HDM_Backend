@@ -50,10 +50,10 @@ test('bounded API lanes keep out-of-order responses attached to their fields',as
  assert.equal(createOvisReader('http://127.0.0.1:8085').isExternal,false);
 });
 
-function compare(label, rapid, tesseract, ovis, {crop=true, group='Claim', modelReaderName}={}){
+function compare(label, rapid, tesseract, ovis, {crop=true, group='Claim', modelReaderName, variants, independentAttempts}={}){
   const field={label,group,value:rapid,status:'matched',alternatives:[],confidence:99,rawValue:rapid};
   const page={number:1,type:'Professional claim',fields:[field],serviceLines:[{line:1}],warnings:[]};
-  const reading={page:1,index:0,text:rapid,confidence:99,independent:{text:tesseract,confidence:99},ovis};
+  const reading={page:1,index:0,text:rapid,confidence:99,independent:{text:tesseract,confidence:99},ovis,variants,independentAttempts};
   applyVerification([page],crop?[reading]:[],{compareOvis:true,modelReaderName});
   verifyDocument({pages:[page]});
   return {field,page};
@@ -78,6 +78,23 @@ test('each possible dissenting reader and a mixed blank trigger review',()=>{
     assert.deepEqual(field.ocrComparison.readings.map(reading=>reading.text),texts);
     assert.equal(field.verification.status,'attention');
   }
+});
+
+test('an existing strong crop attempt can replace an invalid primary reading only with three-reader agreement',()=>{
+  const matching={text:'00123',confidence:94};
+  const disagreement={text:'00128',confidence:98};
+  const recovered=compare('Insured ID','LABEL','00123',read('00123'),{variants:[matching]}).field;
+  assert.equal(recovered.value,'00123');
+  assert.equal(recovered.ocrComparison.readings[0].primaryText,'LABEL');
+  assert.equal(recovered.ocrComparison.readings[0].recoveredFromCropAttempt,true);
+  assert.equal(compare('Insured ID','00123','LABEL',read('00123'),{independentAttempts:[matching]}).field.value,'00123');
+  for(const [primary, model, options] of [
+    ['00128',read('00123'),{variants:[matching]}],
+    ['LABEL',read('00123'),{variants:[matching,disagreement]}],
+    ['LABEL',read('00123'),{variants:[matching],independentAttempts:[disagreement]}],
+    ['LABEL',read('00123'),{variants:[{...matching,confidence:89}]}],
+    ['LABEL',{state:'unavailable',error:'http_429'},{variants:[matching]}],
+  ])assert.equal(compare('Insured ID',primary,'00123',model,options).field.value,'');
 });
 
 test('blank optional fields, required blanks, and unavailable readers stay distinguishable',()=>{
@@ -207,13 +224,10 @@ test('single is the default and batching must be selected explicitly',()=>{
   assert.throws(()=>ovisMode('unknown'),/OCR_OVIS_MODE/);
 });
 
-test('production requires local Ovis and single mode, with independent reserved for opt-in experiments',()=>{
-  assert.throws(()=>ovisDeployment({NODE_ENV:'production'}),/requires a local Ovis/);
-  assert.throws(()=>ovisDeployment({NODE_ENV:'production',OCR_AI_API_KEY:'fake'}),/requires a local Ovis/);
+test('production ignores local Ovis settings, with independent reserved for local experiments',()=>{
   const env={OCR_OVIS_ORIGIN:'http://127.0.0.1:8085'};
-  assert.equal(ovisDeployment({...env,NODE_ENV:'production'}).mode,'single');
+  assert.deepEqual(ovisDeployment({...env,NODE_ENV:'production',OCR_REQUIRE_OVIS:'1',OCR_OVIS_MODE:'independent'}),{mode:'single',required:false,origin:null});
   assert.equal(ovisDeployment({...env,OCR_OVIS_MODE:'independent',OCR_REQUIRE_OVIS:'1'}).mode,'independent');
-  assert.throws(()=>ovisDeployment({...env,NODE_ENV:'production',OCR_OVIS_MODE:'independent'}),/requires OCR_OVIS_MODE=single/);
   assert.throws(()=>ovisDeployment({...env,OCR_OVIS_MODE:'composite'}),/Composite OCR is disabled/);
   assert.throws(()=>ovisDeployment({OCR_REQUIRE_OVIS:'1',OCR_OVIS_ORIGIN:'https://example.invalid'}),/loopback/);
 });

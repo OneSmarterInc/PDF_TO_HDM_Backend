@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime
 from urllib.parse import unquote, quote
 from django.core.serializers.json import DjangoJSONEncoder
+from django.conf import settings
 from django.http import JsonResponse, HttpResponse
 from django.db import transaction
 from .db import one, query, decoded, encoded
@@ -83,6 +84,11 @@ def ensure_queue_space(owner_id):
     if counts['owner_count'] >= owner_limit:
         raise ApiError(429, 'Your pending uploads are at capacity. Try again as your PDFs finish.')
 
+def require_ocr_provider(actor):
+    default_configured = os.getenv('OCR_AI_PROVIDER', '').strip() and os.getenv('OCR_AI_API_KEY', '').strip()
+    if settings.PRODUCTION and not default_configured and not worker.call(f"/ocr-preferences/{actor['id']}").get('canProcess'):
+        raise ApiError(409, 'Connect an OCR API key or ask your administrator to configure a provider.')
+
 def documents(request,actor,suffix=''):
     if not suffix and request.method=='GET':
         if 'batch' in request.GET:
@@ -101,6 +107,7 @@ def documents(request,actor,suffix=''):
         if len(data)>30*1024*1024: raise ApiError(413,'Maximum PDF size is 30 MB.')
         if b'%PDF-' not in data[:1024]: raise ApiError(400,'Choose a valid PDF file.')
         batch_id = parse_batch_id(request.headers['X-Batch-Id']) if 'X-Batch-Id' in request.headers else None
+        require_ocr_provider(actor)
         job_id=str(uuid.uuid4()); name=unquote(request.headers.get('X-File-Name','Document.pdf'))[:200]
         checksum=hashlib.sha256(data).hexdigest()
         job={'id':job_id,'name':name,'sha256':checksum,'status':'queued','message':'Waiting to process…','pages':[],'completed':0,'total':0,'pageProgress':0}
@@ -129,7 +136,7 @@ def documents(request,actor,suffix=''):
             audit(request,actor,'document_created','documents',job_id)
         committed = clock() if clock else 0
         accepted_at = round(time.time()*1000) if clock else 0
-        try: worker.call('/jobs','POST',{'id':job_id,'ownerId':str(actor['id'])})
+        try: worker.call('/jobs','POST',{'id':job_id,'ownerId':str(actor['id'])},timeout=0.5)
         except ApiError: pass  # Durable discovery picks up the upload after worker recovery.
         if clock:
             ended = clock()
@@ -170,9 +177,12 @@ def documents(request,actor,suffix=''):
             except ApiError:
                 pass  # The durable row is gone, so results cannot be saved or recovered.
         return JsonResponse({'ok':True,'cancelled':True})
+    if request.method=='PATCH' and not asset:
+        return correct(request,actor,job_id)
     row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']])
     if not row: raise ApiError(404,'Document not found.')
     if asset == 'retry' and request.method == 'POST':
+        require_ocr_provider(actor)
         with transaction.atomic():
             query('SELECT pg_advisory_xact_lock(4317011)')
             ensure_queue_space(actor['id'])
@@ -190,14 +200,12 @@ def documents(request,actor,suffix=''):
                 raise ApiError(409, 'Only a failed document can be retried.')
             audit(request, actor, 'document_retried', 'documents', job_id)
         try:
-            worker.call('/jobs', 'POST', {'id': str(job_id), 'ownerId': str(actor['id'])})
+            worker.call('/jobs', 'POST', {'id': str(job_id), 'ownerId': str(actor['id'])},timeout=0.5)
         except ApiError:
             pass
         return JsonResponse({'id': job_id}, status=202)
     if asset == 'retry':
         raise ApiError(405, 'Method not allowed')
-    if request.method=='PATCH' and not asset:
-        return correct(request,actor,job_id)
     if asset and asset.startswith('exports/') and request.method=='POST':
         if row['status']!='complete': raise ApiError(404,'Document not found.')
         audit(request,actor,'document_exported','documents',job_id,{'format':asset.split('/')[1]})
@@ -218,7 +226,10 @@ def documents(request,actor,suffix=''):
         return HttpResponse(bytes(stored['data']),content_type='application/pdf' if asset=='original.pdf' else 'image/png')
     if row['status'] in ('queued','processing'):
         try:
-            state=worker.call('/jobs/'+str(job_id))
+            path='/jobs/'+str(job_id)
+            if request.GET.get('progress')=='1':
+                path+='?progress=1'
+            state=worker.call(path)
             if state.get('active'):
                 return JsonResponse({**state['document'], 'created_at': row['created_at'], 'batch_id': row['batch_id']})
             # Processing may have completed between the database and worker reads.
@@ -226,42 +237,71 @@ def documents(request,actor,suffix=''):
         except ApiError: pass
     return JsonResponse(document(row))
 
-def correct(request,actor,job_id):
-    change=read_json(request,8192)
+def apply_correction(doc,change):
     confirm = change.get('confirm', False)
     if type(confirm) is not bool or (confirm and ('value' in change or type(change.get('version')) is not int)):
         raise ApiError(400, 'Confirm the saved field using the current document version.')
+    pi=change.get('page'); fi=change.get('field'); value=change.get('value')
+    if type(pi) is not int or type(fi) is not int or pi<0 or fi<0 or (not confirm and (not isinstance(value,str) or len(value)>4000)):
+        raise ApiError(400,'Invalid correction.')
+    try: field=doc['pages'][pi]['fields'][fi]
+    except (IndexError,KeyError): raise ApiError(400,'Invalid correction.')
+    if confirm:
+        if not field.get('value') and not field.get('blankConfirmed'):
+            raise ApiError(400, 'Enter a value before confirming this field.')
+        field.update(reviewed=True, manuallyConfirmed=True)
+    else:
+        field.pop('manuallyConfirmed', None)
+        if field.get('kind')=='checkbox':
+            if value!='None selected' and value not in [o['label'] for o in field['options']]:
+                raise ApiError(400,'Choose one of the printed options, or None selected.')
+            for option in field['options']: option['state']='selected' if option['label']==value else 'unselected'
+        field.setdefault('originalValue',field.get('rawValue',field.get('value','')))
+        field.update(userEdited=True,value=value,reviewed=True,status='reviewed')
+        if re.fullmatch(r'Service \d+',field['group']):
+            line=next((r for r in doc['pages'][pi].get('serviceLines',[]) if r['line']==int(field['group'].split()[1])),None)
+            names=['Service date from','Service date to','Place of service','Emergency indicator','CPT / HCPCS','Modifiers','Diagnosis pointer','Charge','Days / units','EPSDT / family plan','ID qualifier','Rendering provider ID']
+            if line and field['label'] in names: line['values'][names.index(field['label'])]=value
+            extra={'Revenue code':'revenueCode','Service description':'description','Non-covered charges':'nonCovered'}
+            if line and field['label'] in extra: line[extra[field['label']]]=value
+    return field
+
+
+def correct(request,actor,job_id):
+    payload = read_json(request, 16*1024*1024)
+    batch = 'changes' in payload
+    changes = payload['changes'] if batch else [payload]
+    if batch and (set(payload) != {'version','changes'} or type(payload['version']) is not int
+                  or not isinstance(changes,list) or not 1 <= len(changes) <= 10000):
+        raise ApiError(400, 'Send the current version and a list of corrections.')
+    if not batch and len(request.body)>8192:
+        raise ApiError(413, 'Request is too large.')
     with transaction.atomic():
         row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s FOR UPDATE',[job_id,actor['id']])
         if not row: raise ApiError(404,'Document not found.')
         if row['status']!='complete': raise ApiError(409,'Wait for processing to finish.')
-        if 'version' in change and change['version']!=row['version']:
+        if 'version' in payload and payload['version']!=row['version']:
             raise ApiError(409,'This document changed in another tab. Reload before editing.')
-        doc=document(row); pi=change.get('page'); fi=change.get('field'); value=change.get('value')
-        if type(pi) is not int or type(fi) is not int or pi<0 or fi<0 or (not confirm and (not isinstance(value,str) or len(value)>4000)):
-            raise ApiError(400,'Invalid correction.')
-        try: field=doc['pages'][pi]['fields'][fi]
-        except (IndexError,KeyError): raise ApiError(400,'Invalid correction.')
-        if confirm:
-            if not field.get('value') and not field.get('blankConfirmed'):
-                raise ApiError(400, 'Enter a value before confirming this field.')
-            field.update(reviewed=True, manuallyConfirmed=True)
-        else:
-            field.pop('manuallyConfirmed', None)
-            if field.get('kind')=='checkbox':
-                if value!='None selected' and value not in [o['label'] for o in field['options']]:
-                    raise ApiError(400,'Choose one of the printed options, or None selected.')
-                for option in field['options']: option['state']='selected' if option['label']==value else 'unselected'
-            field.setdefault('originalValue',field.get('rawValue',field.get('value','')))
-            field.update(userEdited=True,value=value,reviewed=True,status='reviewed')
-            if re.fullmatch(r'Service \d+',field['group']):
-                line=next((r for r in doc['pages'][pi].get('serviceLines',[]) if r['line']==int(field['group'].split()[1])),None)
-                names=['Service date from','Service date to','Place of service','Emergency indicator','CPT / HCPCS','Modifiers','Diagnosis pointer','Charge','Days / units','EPSDT / family plan','ID qualifier','Rendering provider ID']
-                if line and field['label'] in names: line['values'][names.index(field['label'])]=value
-                extra={'Revenue code':'revenueCode','Service description':'description','Non-covered charges':'nonCovered'}
-                if line and field['label'] in extra: line[extra[field['label']]]=value
+        doc = document(row)
+        fields = []
+        seen = set()
+        for change in changes:
+            if batch and (not isinstance(change,dict) or set(change) != {'page','field','value'}):
+                raise ApiError(400, 'Invalid correction.')
+            field = apply_correction(doc,change)
+            target = (change['page'],change['field'])
+            if target in seen:
+                raise ApiError(400, 'Each field can be edited once per save.')
+            seen.add(target)
+            fields.append({'page':target[0]+1,'field':field['label']})
         doc=worker.call('/verify','POST',doc)
         version=row['version']+1; doc['version']=version
         query('UPDATE documents SET result=%s,version=%s,updated_at=now() WHERE id=%s',[encoded(doc),version,job_id])
-        audit(request,actor,'document_field_confirmed' if confirm else 'document_updated','documents',job_id,{'page':pi+1,'field':field['label']})
-    return JsonResponse({'version':version,'field':doc['pages'][pi]['fields'][fi],'pages':doc['pages'],'verification':doc['verification'],'serviceLines':doc['pages'][pi].get('serviceLines',[])})
+        action = 'document_field_confirmed' if payload.get('confirm') else 'document_updated'
+        metadata = {'count':len(fields),'fields':fields} if batch else fields[0]
+        audit(request,actor,action,'documents',job_id,metadata)
+    response = {'version':version,'pages':doc['pages'],'verification':doc['verification']}
+    if not batch:
+        page = doc['pages'][payload['page']]
+        response.update(field=page['fields'][payload['field']],serviceLines=page.get('serviceLines',[]))
+    return JsonResponse(response)

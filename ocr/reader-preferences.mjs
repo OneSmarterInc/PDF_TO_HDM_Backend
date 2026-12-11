@@ -1,13 +1,14 @@
 import {createCipheriv, createDecipheriv, randomBytes} from 'node:crypto';
 import {providerConfig, providerReader, verifyProviderKey} from './api-providers.mjs';
 
-export function createReaderPreferences(pool, env, localOrigin, readerOptions = {}) {
+export function createReaderPreferences(pool, env, readerOptions = {}, {defaultReader = null, required = false} = {}) {
   const secret = env.OCR_USER_API_KEY_SECRET?.trim();
-  if (secret && (!/^[0-9a-f]{64}$/i.test(secret) || !localOrigin)) {
-    throw Error('User OCR API keys require a 32-byte hex OCR_USER_API_KEY_SECRET and a local Ovis origin.');
+  if (secret && !/^[0-9a-f]{64}$/i.test(secret)) {
+    throw Error('User OCR API keys require a 32-byte hex OCR_USER_API_KEY_SECRET.');
   }
   const encryptionKey = secret ? Buffer.from(secret, 'hex') : null;
   const available = Boolean(encryptionKey);
+  if (required && !defaultReader && !available) throw Error('Production OCR requires a default API provider or secure user API keys.');
   const pending = new Set();
   function associatedData(userId, provider) {
     return Buffer.from(JSON.stringify([userId, provider.id, provider.endpoint.href, provider.model]));
@@ -30,17 +31,20 @@ export function createReaderPreferences(pool, env, localOrigin, readerOptions = 
     } catch {return null;}
   }
   async function lookup(userId) {
+    if (!available) return undefined;
     const {rows} = await pool.query('SELECT enabled, encrypted_key, provider FROM user_ocr_preferences WHERE user_id=$1',[userId]);
     return rows[0];
   }
   function publicSettings(userId,row) {
     const usable = Boolean(decrypt(userId,row));
-    return {available,provider:row?.provider||null,hasKey:Boolean(row),needsReplacement:Boolean(row&&!usable),enabled:Boolean(row?.enabled&&usable)};
+    return {available,provider:row?.provider||null,hasKey:Boolean(row),needsReplacement:Boolean(row&&!usable),enabled:Boolean(row?.enabled&&usable),
+      canProcess:!required || (row?.enabled ? usable : Boolean(defaultReader)),
+      defaultReader:defaultReader?.readerName||null, required};
   }
   return {
     async get(userId) {return publicSettings(userId,await lookup(userId));},
     async update(userId, {enabled,apiKey,provider:providerId}) {
-      if (pending.has(userId)) return null;
+      if (!available || pending.has(userId)) return null;
       pending.add(userId);
       try {
         if (!enabled && apiKey === undefined) {
@@ -62,15 +66,15 @@ export function createReaderPreferences(pool, env, localOrigin, readerOptions = 
     },
     async remove(userId) {
       if (pending.has(userId)) throw Error('Connection check in progress');
-      await pool.query('DELETE FROM user_ocr_preferences WHERE user_id=$1',[userId]);
+      if (available) await pool.query('DELETE FROM user_ocr_preferences WHERE user_id=$1',[userId]);
       return publicSettings(userId);
     },
-    async readerFor(userId,localReader,limits) {
-      if (!available) return localReader;
+    async readerFor(userId,limits) {
       const row = await lookup(userId);
       const apiKey = row?.enabled ? decrypt(userId,row) : null;
       return apiKey ? providerReader(providerConfig(row.provider,env),apiKey,
-        {...readerOptions,...(limits?{limit:limits[row.provider]}:{})}) : localReader;
+        {...readerOptions,...(limits?{limit:limits[row.provider]}:{})})
+        : required && row?.enabled ? null : (defaultReader?.forDocument?.() ?? defaultReader);
     },
   };
 }

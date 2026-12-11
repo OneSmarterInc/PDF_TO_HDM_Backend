@@ -33,15 +33,15 @@ Excel generation uses project-installed ExcelJS and the same existing worksheet 
 
 ## Per-account OCR API keys
 
-Run migrations 006 and 007 before deploying the backend. Set `OCR_USER_API_KEY_SECRET` to a persistent 32-byte hex secret (Secrets Manager in ECS). Keep `OCR_OVIS_ORIGIN` configured and the deployment-wide `OCR_AI_API_KEY` unset. Users enter their own provider key in the upload page; no user API key goes in the backend environment. Preserve the encryption secret across restarts. Changing it or a provider model requires users to reconnect.
+Run migrations 006 and 007 before deploying the backend. Set `OCR_USER_API_KEY_SECRET` to a persistent 32-byte hex secret in Secrets Manager for ECS. Users enter their own provider key on the upload page. The backend stores it encrypted and respects the user's selected provider. Preserve the encryption secret across restarts. Changing it or a provider model requires users to reconnect.
 
-The upload page has a toggle, provider selector (OpenAI, Claude, Gemini), password field and Connect button. Connect sends a small text request to the selected model to validate credentials and account access; provider charges may apply. Only successful checks save the encrypted key. Failed checks preserve the prior settings. Disabling saves immediately and selects the server model. The server sends PDF field crops through the provider's native API. RapidOCR and Tesseract stay local. Reader selection happens when each document starts processing; already-running jobs retain their reader.
+The upload page lets users select a provider and connect a key. Connect sends a small text request to validate credentials and account access. Only successful checks save the encrypted key. Disabling a personal key selects the configured default provider, if available. Reader selection happens when each document starts processing. Already-running jobs retain their reader.
 
 Default models are `gpt-4.1-mini`, `claude-sonnet-4-5`, and `gemini-3.5-flash-lite`. Operators can override them with `OCR_OPENAI_MODEL`, `OCR_CLAUDE_MODEL`, and `OCR_GEMINI_MODEL`. User input cannot override provider endpoints. Keys are never returned to the browser or saved to browser storage. A successful connection check does not guarantee future quota or document-processing success.
 
 Provider protocols: [OpenAI vision](https://developers.openai.com/api/docs/guides/images-vision), [Claude vision](https://platform.claude.com/docs/en/build-with-claude/vision), [Gemini image understanding](https://ai.google.dev/gemini-api/docs/image-understanding).
 
-The external reader reduces local model inference for opted-in documents. The local model remains loaded to serve other accounts and pass readiness checks. Provider failures flag affected fields for review. Approve the provider for the workspace's document data before enabling the feature.
+Use providers approved for the workspace's document data. The portal's health endpoint checks the API, database, and worker independently of provider quota and credentials.
 
 ## Verification commands
 
@@ -62,32 +62,16 @@ Local QA is not an external penetration test, compliance certification, public T
 ## Password policy update (2026-10-31)
 
 Personal passwords still accept 6–128 characters and reject common or username-derived values. First-login/reset password changes, Argon2id and session controls remain enforced. Review longer minimums, expiry and MFA before production rollout.
-## OvisOCR3 field verification
+## Production API field verification
 
-Run OvisOCR3 on the same host or task network namespace as the OCR worker. A local llama.cpp server needs both the [OvisOCR3 GGUF weights and the matching vision projector](https://huggingface.co/michalland/OvisOCR3-GGUF). Start it with:
+Production uses RapidOCR and Tesseract for page and crop recognition. Gemini, Claude or OpenAI supplies the third field reading. The AWS task has one application container and requires outbound HTTPS to the configured provider endpoints. Each provider receives the field image and its label. A rejected, unavailable or conflicting reading remains subject to Needs review.
 
-```console
-llama-server --model OvisOCR3-Q8_0.gguf --mmproj mmproj-OvisOCR3-F16.gguf --alias ovisocr3 --host 127.0.0.1 --port 8085 --ctx-size 4096 --parallel 1 --cache-ram 0 --reasoning off --no-webui --cors-origins localhost
-```
+For a server-wide reader, set `OcrDefaultProvider` to `gemini`, `claude` or `openai` and add `OCR_AI_API_KEY` to the runtime Secrets Manager JSON before updating the stack. Outside CloudFormation, set `OCR_AI_PROVIDER` and `OCR_AI_API_KEY` in the server environment. Give the OCR worker and Django the same settings. With `OcrDefaultProvider=none`, users connect their own key from the portal before uploading. A connected personal key takes precedence over the default. Preserve `OCR_USER_API_KEY_SECRET`, the existing 32-byte hex key that encrypts personal credentials. Changing a provider model can require users to reconnect their stored key. Remove `OvisImageUri` from the stack parameter file when moving an existing deployment to this template.
 
-Set `OCR_OVIS_ORIGIN=http://127.0.0.1:8085` in the portal environment and restart the worker. The initial page OCR locates the structured fields. As each original image crop becomes available, the worker sends it to OvisOCR3 while RapidOCR and Tesseract continue the field close-ups. The worker waits for all three readings before comparing them. Disputed, invalid, or unavailable readings go to Needs review. The portal stores and displays each reading for review. Instructions, unstructured page text, and checkbox detection use their existing paths. Existing saved exact-PDF reviews are reused by the existing workflow. Use **Process a new copy** for a fresh comparison.
+API verification starts when the first page has mapped field crops, while the remaining pages continue OCR. The task defaults to two requests in flight across its worker. Set `OcrApiConcurrency` and, if the account requires a start-rate limit, `OcrApiMinIntervalMs` from provider quota. Tune concurrency with accepted responses and review counts alongside latency. A rate-limited run can finish sooner because it produced fewer readings.
 
-OvisOCR3 receives each complete field crop scaled proportionally to fit within 640 × 128 pixels. Use `--cache-ram 0` to disable the server's RAM cache for previously processed prompts. The live model and slot-local inference state stay initialized. A local Ovis request has a 60-second deadline from dispatch. An expired or incomplete response still sends the field to Needs review.
+Gemini starts are spaced 4,500 milliseconds apart by default across the worker. Tune `OcrGeminiMinIntervalMs` (locally `OCR_GEMINI_MIN_INTERVAL_MS`) against the Google AI Studio limits for the active project. The worker retries transient `429` and `503` responses up to twice, observes provider retry delays within a 60-second budget per backoff, and stops dispatching for the affected document if the provider reports a daily quota, a longer delay, or repeated failures. Fields with unavailable evidence remain in review.
 
-### API key alternative
+Set `OcrProfile=1` on staging to collect `OCR_PROFILE_UPLOAD` and `OCR_PROFILE_JOB` records. Compare fresh copies of the same synthetic PDFs at the same task size and quota. Record time from upload to ready, queue wait, provider request time and errors, and compare field values, evidence and review decisions against annotated fixtures.
 
-Set these in the server environment or the portal's private `.env`, then restart the portal:
-
-```dotenv
-OCR_AI_API_KEY=<bearer-token>
-OCR_AI_ENDPOINT=https://ocr-ai.company.example/v1/chat/completions
-OCR_AI_MODEL=<vision-model-id>
-```
-
-The endpoint must support [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) with base64 PNG image input, strict JSON schema output, and `max_completion_tokens`. Use an endpoint approved for claim field images within the company environment. The worker sends the crop image and its field label.
-
-A nonblank key selects the API as the third reader. A blank or unset key selects local OvisOCR3 when `OCR_OVIS_ORIGIN` is configured. With neither configured, the portal uses its existing RapidOCR and Tesseract workflow. An API error counts as an unavailable reading and flags the affected field for review. To switch back to the local reader, clear the key and restart with `OCR_OVIS_ORIGIN` set.
-
-With the model running, the isolated QA benchmark `node scripts/test-parallel-ocr.cjs --ovis` runs the synthetic digital and scanned claim fixtures with and without the model. Add `--ovis-only` to retest only the model-enabled path and write `tmp/ovis-ocr-overlap-timing.json`. The report includes the time OvisOCR3 spends reading alongside library OCR and the time the worker waits for the model after both libraries finish.
-
-`OCR_OVIS_MODE=single` uses one request per field and is mandatory in production. Nonproduction experiments may select `independent` explicitly. The previous `engine` name is an alias for `independent`. The worker rejects `composite`. Requests wait before reading crop bytes and before their HTTP deadlines start. For the two-PDF comparison, start a fresh model server before each mode with `--parallel 2 --ctx-size 8192 --cont-batching --cache-ram 0` and run `node scripts/test-parallel-ocr.cjs --ovis --ovis-matrix --ovis-mode=<mode> --report=tmp/ovis-<mode>.json`. On Windows, set `OVIS_BENCH_SERVER_PID` to the model server process ID to include its working set in the sample.
+For a basic Linux regression, set `TEST_IMAGE` and run `node scripts/test-container.cjs`. The default provider replay stays inside the test. To qualify live extraction on synthetic documents, also supply `TEST_OCR_API_KEY` and `TEST_OCR_PROVIDER` and set `TEST_FULL_OCR=1`.

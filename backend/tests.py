@@ -225,3 +225,74 @@ class DocumentContracts(SimpleTestCase):
         with patch.object(documents,'query') as query:
             with self.assertRaises(security.ApiError) as error: documents.documents(request,{'id':uuid.uuid4()})
             self.assertEqual(error.exception.status,400);query.assert_not_called()
+
+    @override_settings(PRODUCTION=True)
+    def test_production_upload_without_a_provider_never_queues(self):
+        owner_id = uuid.uuid4()
+        request = self.factory.post('/api/documents', b'%PDF-1.7', content_type='application/pdf')
+        with patch.dict(documents.os.environ, {'OCR_AI_PROVIDER': '', 'OCR_AI_API_KEY': ''}), \
+                patch.object(documents.worker, 'call', return_value={'canProcess': False}) as preferences, \
+                patch.object(documents, 'query') as query:
+            with self.assertRaises(security.ApiError) as error:
+                documents.documents(request, {'id': owner_id})
+        self.assertEqual(error.exception.status, 409)
+        preferences.assert_called_once_with(f'/ocr-preferences/{owner_id}')
+        query.assert_not_called()
+
+    def test_poll_requests_compact_live_status_and_gets_full_result_on_completion(self):
+        owner = {'id': uuid.uuid4()}
+        job_id = uuid.uuid4()
+        request = self.factory.get(f'/api/documents/{job_id}?progress=1')
+        row = {'id': job_id, 'name': 'claim.pdf', 'sha256': 'a'*64, 'version': 1,
+               'status': 'processing', 'created_at': None, 'batch_id': None, 'result': {}}
+        with patch.object(documents, 'one', return_value=row), patch.object(
+            documents.worker, 'call', return_value={'active': True, 'document': {'status': 'processing', 'completed': 1}}
+        ) as worker:
+            progress = json.loads(documents.documents(request, owner, str(job_id)).content)
+        worker.assert_called_once_with(f'/jobs/{job_id}?progress=1')
+        self.assertEqual(progress['completed'], 1)
+        self.assertNotIn('pages', progress)
+        complete = {**row, 'status': 'complete', 'result': {'pages': [{'number': 1}]}}
+        with patch.object(documents, 'one', side_effect=[row, complete]), patch.object(
+            documents.worker, 'call', return_value={'active': False}
+        ):
+            result = json.loads(documents.documents(request, owner, str(job_id)).content)
+        self.assertEqual(result['pages'], [{'number': 1}])
+
+    def test_bulk_corrections_validate_and_persist_once(self):
+        owner = {'id': uuid.uuid4()}
+        job_id = uuid.uuid4()
+        initial = {'pages': [{'fields': [
+            {'group': 'Patient', 'label': 'Name', 'value': 'First'},
+            {'group': 'Patient', 'label': 'City', 'value': 'Old Town'},
+        ]}], 'verification': {}}
+        row = {'id': job_id, 'name': 'claim.pdf', 'sha256': 'a'*64, 'version': 2,
+               'status': 'complete', 'result': json.dumps(initial)}
+        changes = [{'page': 0, 'field': 0, 'value': 'Second'}, {'page': 0, 'field': 1, 'value': 'New Town'}]
+        path = f'/api/documents/{job_id}'
+        request = self.factory.patch(path, {'version': 2, 'changes': changes}, content_type='application/json')
+        with patch.object(documents.transaction, 'atomic', side_effect=nullcontext), patch.object(
+            documents, 'one', return_value=row
+        ) as load, patch.object(documents.worker, 'call', side_effect=lambda _, __, doc: doc) as verify, patch.object(
+            documents, 'query'
+        ) as write, patch.object(documents, 'audit') as audit:
+            result = json.loads(documents.documents(request, owner, str(job_id)).content)
+        self.assertEqual([field['value'] for field in result['pages'][0]['fields']], ['Second', 'New Town'])
+        self.assertEqual(result['version'], 3)
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(verify.call_count, 1)
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual(audit.call_args.args[-1]['count'], 2)
+
+        invalid = [{'version': 1, 'changes': changes}, {'version': 2, 'changes': [changes[0], changes[0]]},
+                   {'version': 2, 'changes': [changes[0], {**changes[1], 'field': 200}]}]
+        for payload, status in zip(invalid, [409, 400, 400]):
+            with self.subTest(payload=payload), patch.object(documents.transaction, 'atomic', side_effect=nullcontext), patch.object(
+                documents, 'one', return_value=row
+            ), patch.object(documents.worker, 'call') as verify, patch.object(documents, 'query') as write:
+                request = self.factory.patch(path, payload, content_type='application/json')
+                with self.assertRaises(security.ApiError) as error:
+                    documents.documents(request, owner, str(job_id))
+            self.assertEqual(error.exception.status, status)
+            verify.assert_not_called()
+            write.assert_not_called()

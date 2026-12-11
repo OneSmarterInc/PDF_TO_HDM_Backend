@@ -1,4 +1,6 @@
-import {createDocumentStore,publicDocument} from './document-store.mjs';
+import {createDocumentStore,publicDocument,publicProgress} from './document-store.mjs';
+import {tesseractPreview} from './progressive-results.mjs';
+import {applyThreeReaderComparison} from './accuracy.mjs';
 
 
 import 'dotenv/config';
@@ -28,7 +30,7 @@ import {createWorker} from 'tesseract.js';
 import {isClaimInstructionPage,organize} from './extract.mjs';
 
 
-import {extractAccurate,chooseReading,applyVerification,applyCheckboxes,canSkipFieldCloseup,normalizeReading,needsHospitalCropRetry} from './accuracy.mjs';
+import {extractAccurate,chooseReading,applyVerification,applyCheckboxes,canSkipFieldCloseup,normalizeReading,needsHospitalCropRetry,pageFieldReading,pageReadingsAgree} from './accuracy.mjs';
 
 import {findSavedReview,savedReviewMatches} from './review-cache.mjs';
 
@@ -39,7 +41,8 @@ import {serialConsumer,streamFieldPages,streamReadyFieldPages} from './pipeline.
 import {verifyDocument} from './auto-verify.mjs';
 import {createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisReady} from './ovis-ocr.mjs';
 import {nextDocument} from './scheduling.mjs';
-import {ProviderConnectionError} from './api-providers.mjs';
+import {defaultProviderReader,ProviderConnectionError} from './api-providers.mjs';
+import {createGeminiPacing} from './gemini-pacing.mjs';
 import {createReaderPreferences} from './reader-preferences.mjs';
 import {traceStage,processingFailure} from './failure-diagnostics.mjs';
 import {initialPageEngines,trackPageEngine} from './engine-progress.mjs';
@@ -54,6 +57,7 @@ const root = path.dirname(ocrDir);
 const run = promisify(execFile);
 const profiling = process.env.OCR_PROFILE === '1';
 const workerStartup = profiling ? performance.now() : 0;
+const requireApi = process.env.NODE_ENV === 'production';
 const {mode:modelMode,required:requireOvis,origin:localOvisOrigin} = ovisDeployment(process.env);
 
 const {port,host,origin}=serverConfig();
@@ -77,17 +81,23 @@ if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
 }
 const modelParallelism = modelMode === 'independent' ? 2 : 1;
 const parallelThreeReaders = parallelThreeReaderEnabled();
-const streamApiVerification = process.env.OCR_STREAM_API_VERIFICATION === '1';
+const streamApiVerification = (process.env.OCR_STREAM_API_VERIFICATION ?? (requireApi ? '1' : '0')) === '1';
 const apiParallelism = Number(process.env.OCR_API_CONCURRENCY ?? (streamApiVerification||parallelThreeReaders ? 2 : modelParallelism));
 if (!Number.isInteger(apiParallelism) || apiParallelism < 1 || apiParallelism > 4) throw Error('OCR_API_CONCURRENCY must be between 1 and 4');
 const apiMinInterval = Number(process.env.OCR_API_MIN_INTERVAL_MS ?? 0);
 if(!Number.isInteger(apiMinInterval)||apiMinInterval<0||apiMinInterval>60000)throw Error('OCR_API_MIN_INTERVAL_MS must be between 0 and 60000');
-const apiLimit = createInferenceLimiter(apiParallelism, (concurrency - 1) * apiParallelism, apiMinInterval);
+const geminiMinInterval = Number(process.env.OCR_GEMINI_MIN_INTERVAL_MS ?? 4500);
+if(!Number.isInteger(geminiMinInterval)||geminiMinInterval<0||geminiMinInterval>60000)throw Error('OCR_GEMINI_MIN_INTERVAL_MS must be between 0 and 60000');
+const geminiPacing=createGeminiPacing(geminiMinInterval);
+const pageFirstEnabled = process.env.OCR_PAGE_FIRST === '1';
+const apiLimit = createInferenceLimiter(apiParallelism, (concurrency - 1) * apiParallelism + (pageFirstEnabled?concurrency:0), apiMinInterval);
 const perProviderLimits=providerLimits(process.env,apiLimit,concurrency,apiParallelism);
 const modelLimit = createInferenceLimiter(modelParallelism, (concurrency - 1) * modelParallelism);
 const defaultReaderEnv = process.env.OCR_USER_API_KEY_SECRET ? {...process.env, OCR_AI_API_KEY:''} : process.env;
-const defaultModelReader = createConfiguredCropReader(defaultReaderEnv, {limit:defaultReaderEnv.OCR_AI_API_KEY?.trim()?apiLimit:modelLimit});
-const readerPreferences = createReaderPreferences(pool, process.env, localOvisOrigin, {limit:apiLimit});
+const defaultModelReader = requireApi || process.env.OCR_AI_PROVIDER
+  ? defaultProviderReader(process.env, perProviderLimits, {geminiPacing})
+  : createConfiguredCropReader(defaultReaderEnv, {limit:defaultReaderEnv.OCR_AI_API_KEY?.trim()?apiLimit:modelLimit});
+const readerPreferences = createReaderPreferences(pool, process.env, {limit:apiLimit,geminiPacing}, {defaultReader:defaultModelReader,required:requireApi});
 const fieldProcesses = Number(process.env.OCR_FIELD_PROCESSES ?? (concurrency > 1 ? 1 : 2));
 if (![1, 2].includes(fieldProcesses)) throw Error('OCR_FIELD_PROCESSES must be 1 or 2');
 const tuningThreads = process.env.OCR_NEURAL_THREADS !== undefined || concurrency > 1;
@@ -220,7 +230,11 @@ async function processDocument(slot, job, profile) {
       record(profile, 'claimWriteMs', step);
       if (profile) profile.processingAtMs = Date.now();
       failureStage='preferences';
-      const readWithModel = await readerPreferences.readerFor(job.ownerId, defaultModelReader,coordinator?perProviderLimits:undefined);
+      const readWithModel = await readerPreferences.readerFor(job.ownerId, perProviderLimits);
+      const pageFirst = pageFirstEnabled && Boolean(readWithModel?.page);
+      const pageReadings = new Map();
+      const acceptedPageReadings = [];
+      if (requireApi && !readWithModel) throw Object.assign(new Error('OCR API provider required'), {code:'ocr_provider_required'});
       const streaming = Boolean(coordinator)||(streamApiVerification && readWithModel?.isExternal);
       const readerParallelism = readWithModel?.isExternal ? apiParallelism : modelParallelism;
       const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
@@ -235,11 +249,13 @@ async function processDocument(slot, job, profile) {
       if (profile) profile.previewScratchReadyAtMs = Date.now();
       childTimings(profile, rendered.stdout);
       const pages = JSON.parse(await fs.readFile(path.join(job.dir,'pages.json'),'utf8'));
+      await store.publishPreviews(job,pages);
+      job.previewPages=[];job.previewRevision=0;
 
       timed('renderMs');
 
       step = now();
-      const saved = job.forceFreshOcr || requireOvis ? null : await findSavedReview(pool, job.sha256, job.ownerId);
+      const saved = job.forceFreshOcr || requireApi || requireOvis ? null : await findSavedReview(pool, job.sha256, job.ownerId);
 
       record(profile, 'savedReviewLookupMs', step);
       if(savedReviewMatches(saved,job.sha256,pages)){
@@ -359,6 +375,9 @@ async function processDocument(slot, job, profile) {
         const {data} = await recognize(path.join(job.dir,`page-${page.number}.png`),'tesseractPage');
 
         results.push(data);
+        job.previewPages.push(tesseractPreview(data,page));
+        job.previewRevision++;
+        if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
         tessReady.get(page.number).resolve(data);
 
       }
@@ -439,12 +458,46 @@ async function processDocument(slot, job, profile) {
         }
 
         job.pages.push(organized);
+        job.previewRevision++;
 
         job.completed = page.number;
-        const fields=organized.fields.flatMap((field,index)=>
+        let fields=organized.fields.flatMap((field,index)=>
           selectiveCloseups && canSkipFieldCloseup(field) ? [] :
           [{page:page.number,index,label:field.label,bbox:field.bbox,...(readWithModel?{ovis:modelMode}:{}),...(coordinator?{parallelReaders:true}:{})}]);
         coordinator?.register(fields);
+        if(pageFirst && fields.length){
+          job.message='Comparing the two page OCR readings with the API page reading…';
+          const started=now();
+          const targets=fields.map(({index,bbox})=>({id:'f'+index,
+            group:organized.fields[index].group,label:organized.fields[index].label,
+            box:[bbox.x0/page.width,bbox.y0/page.height,bbox.x1/page.width,bbox.y1/page.height]}));
+          const perform=()=>traceStage('model',()=>readWithModel.page(path.join(job.dir,`page-${page.number}.png`),targets,readySignal,
+            profile?()=>{profile.apiPageAttempts=(profile.apiPageAttempts||0)+1;}:undefined));
+          if(coordinator)coordinator.diagnostics.readers.ai.requestCount++;
+          const results=(coordinator?await coordinator.run('ai',perform):await perform())||{};
+          record(profile,'apiPageWallMs',started);
+          if(profile)profile.apiPageRequests=(profile.apiPageRequests||0)+1;
+          fields=fields.filter(target=>{
+            const model=results['f'+target.index]||{state:'unavailable',error:'missing_reading'};
+            const reading=pageFieldReading(organized.fields[target.index],page.number,target.index,model);
+            pageReadings.set(page.number+':'+target.index,reading);
+            const agreed=pageReadingsAgree(organized.fields[target.index],reading,readWithModel.readerName);
+            // A failed page API call must not fan out into hundreds of failed
+            // crop requests. Preserve the missing third reading for review.
+            if(!agreed && model.state!=='unavailable')return true;
+            acceptedPageReadings.push(reading);
+            const field=organized.fields[target.index];
+            applyThreeReaderComparison(field,reading,job.id,page.number,target.index,readWithModel.readerName);
+            field.backgroundVerification='complete';
+            field.verification={status:field.ocrComparison.needsReview?'attention':'passed',messages:[]};
+            job.previewRevision++;
+            coordinator?.field('rapidocr',target,typeof reading.text==='string'?reading:undefined);
+            coordinator?.field('tesseract',target,reading.independent);
+            coordinator?.field('ai',target,model);
+            if(profile&&agreed)profile.pageFieldsAccepted=(profile.pageFieldsAccepted||0)+1;
+            return false;
+          });
+        }
         pending.push(...fields);
         job.verifyTotal=pending.length;
         if(profile)profile.cropFieldsRequested=pending.length;
@@ -469,6 +522,21 @@ async function processDocument(slot, job, profile) {
         const ovisRequests=profile?[]:null;
         let ovisCompleted=0;
         const cropKey=({page,index})=>page+':'+index;
+        const publishField=crop=>{
+          if(!readWithModel)return;
+          const key=cropKey(crop);
+          const local=readings.find(r=>cropKey(r)===key);
+          const rapid=coordinator?rapidReadings.get(key):local;
+          const model=ovisReadings.get(key);
+          if(!local||!rapid||!model)return;
+          const field=job.pages.find(p=>p.number===crop.page)?.fields[crop.index];
+          if(!field||field.backgroundVerification==='complete')return;
+          applyThreeReaderComparison(field,{...rapid,independent:local.independent,
+            independentAttempts:local.independentAttempts,ovis:model},job.id,crop.page,crop.index,readWithModel.readerName);
+          field.backgroundVerification='complete';
+          field.verification={status:field.ocrComparison.needsReview?'attention':'passed',messages:[]};
+          job.previewRevision++;
+        };
         const profileRequest=profile ? request=>ovisRequests.push(request) : undefined;
         const cropLabel=crop=>job.pages.find(page=>page.number===crop.page).fields[crop.index].label;
         const readOne=async crop=>{
@@ -493,6 +561,7 @@ async function processDocument(slot, job, profile) {
           if(ovisReadings.has(cropKey(crop)))throw Error('Duplicate model field response');
           coordinator?.field('ai',crop,result);
           ovisReadings.set(cropKey(crop),result);
+          publishField(crop);
           ovisCompleted++;
           if(job.message===modelProgress) job.verified=ovisCompleted;
         };
@@ -567,6 +636,7 @@ async function processDocument(slot, job, profile) {
             coordinator.diagnostics.readers.tesseract.retryCount+=Math.max(0,(reading.independentAttempts?.length||1)-1);
           }else await readTesseractCrop(reading);
           readings.push(reading);job.verified=readings.length;job.verifyTotal=pending.length;
+          publishField(reading);
         });
 
         const parallelism = fieldProcesses;
@@ -625,6 +695,7 @@ async function processDocument(slot, job, profile) {
                     if(typeof reading.text!=='string'||!Number.isFinite(reading.confidence)||!Array.isArray(reading.variants)||
                       reading.variants.some(v=>typeof v.text!=='string'||!Number.isFinite(v.confidence)))throw Error('Malformed field reading');
                     rapidReadings.set(cropKey(reading),reading);
+                    publishField(reading);
                     coordinator.field('rapidocr',reading,reading);
                   }else emit(reading);
                 } catch (error) { streamError = error; }
@@ -698,6 +769,11 @@ async function processDocument(slot, job, profile) {
           record(profile, 'ovisWaitAfterLibrariesMs', step);
         }
         if(verificationError||libraryResult?.error) throw verificationError??libraryResult.error;
+        readings.push(...acceptedPageReadings);
+        for(const reading of readings){
+          const initial=pageReadings.get(cropKey(reading));
+          if(initial)job.pages.find(p=>p.number===reading.page).fields[reading.index].pageReadingEvidence=initial;
+        }
         coordinator?.finish();
         if(coordinator)coordinator.diagnostics.comparison='running';
         step = now();
@@ -916,7 +992,8 @@ const server=http.createServer(async(req,res)=>{
   if (req.method === 'GET') {
    if (!job || (['complete','error'].includes(job.status) && !job.persisting)) return json(res, 200, {active:false});
    const state = job.persisting ? {status:'processing',message:'Saving verified results…'} : {};
-   return json(res, 200, {active:true,document:{...publicDocument(job), ...state}});
+    const document=url.searchParams.get('progress')==='1'?publicProgress(job):publicDocument(job);
+    return json(res, 200, {active:true,document:{...document, ...state}});
   }
   if (req.method === 'DELETE') {
    if (job) job.cancelled = true;

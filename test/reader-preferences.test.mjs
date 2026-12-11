@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createReaderPreferences} from '../ocr/reader-preferences.mjs';
-import {providerConfig,providerTransport,providerReader,verifyProviderKey} from '../ocr/api-providers.mjs';
+import {defaultProviderReader,providerConfig,providerTransport,providerReader,verifyProviderKey} from '../ocr/api-providers.mjs';
 
 for (const id of ['openai','claude','gemini']) test(id+' uses native authentication and validates connection',async()=>{
  const provider=providerConfig(id);
@@ -32,26 +32,45 @@ test('keys are verified before encrypted storage, isolated by user and provider,
  }};
  const env={OCR_USER_API_KEY_SECRET:'71'.repeat(32)};
  let accepted=true;
- const options=createReaderPreferences(pool,env,new URL('http://127.0.0.1:8085'),{fetchImpl:async()=>accepted?Response.json({choices:[{finish_reason:'stop',message:{content:'OK'}}]}):new Response('',{status:401})});
  const local=()=>{};
+ const options=createReaderPreferences(pool,env,{fetchImpl:async()=>accepted?Response.json({choices:[{finish_reason:'stop',message:{content:'OK'}}]}):new Response('',{status:401})},{defaultReader:local});
  assert.equal(await options.update('one',{enabled:true,apiKey:'test-key',provider:'unknown'}),null);
  assert.equal((await options.update('one',{enabled:true,apiKey:'test-key',provider:'openai'})).enabled,true);
  const saved=rows.get('one');
  assert.equal(saved.encrypted_key.includes('test-key'),false);
- assert.equal((await options.readerFor('one',local)).readerName,'API model (gpt-4.1-mini)');
+ assert.equal((await options.readerFor('one')).readerName,'API model (gpt-4.1-mini)');
  rows.set('two',{...saved});
- assert.equal(await options.readerFor('two',local),local);
+ assert.equal(await options.readerFor('two'),local);
  rows.set('one',{...saved,provider:'claude'});
- assert.equal(await options.readerFor('one',local),local);
+ assert.equal(await options.readerFor('one'),local);
  rows.set('one',saved);
  accepted=false;
  await assert.rejects(options.update('one',{enabled:true,apiKey:'bad',provider:'gemini'}),{code:'invalid_key'});
  assert.equal(rows.get('one'),saved);
  await options.update('one',{enabled:false});
- assert.equal(await options.readerFor('one',local),local);
+ assert.equal(await options.readerFor('one'),local);
  assert.equal((await options.get('one')).hasKey,true);
  await options.remove('one');
  assert.equal((await options.get('one')).hasKey,false);
+});
+
+test('production uses its configured default API or requires a usable per-user provider',async()=>{
+ let row;
+ const pool={query:async()=>({rows:row?[row]:[]})};
+ const env={OCR_USER_API_KEY_SECRET:'aa'.repeat(32)};
+ assert.throws(()=>createReaderPreferences(pool,{}, {},{required:true}),/requires a default API provider/);
+ assert.throws(()=>defaultProviderReader({OCR_AI_PROVIDER:'gemini'},{}),/OCR_AI_API_KEY/);
+ const claude=defaultProviderReader({OCR_AI_PROVIDER:'claude',OCR_AI_API_KEY:'synthetic-key'},{});
+ const configured=createReaderPreferences(pool,env,{}, {required:true,defaultReader:claude});
+ const personal=createReaderPreferences(pool,env,{}, {required:true});
+ assert.equal((await configured.get('owner')).canProcess,true);
+ assert.equal(await configured.readerFor('owner'),claude);
+ assert.equal((await personal.get('owner')).canProcess,false);
+ row={enabled:true,provider:'gemini',encrypted_key:Buffer.alloc(32)};
+ assert.equal((await configured.get('owner')).canProcess,false);
+ assert.equal(await configured.readerFor('owner'),null);
+ row.enabled=false;
+ assert.equal(await configured.readerFor('owner'),claude);
 });
 
 for (const id of ['openai','claude','gemini']) test(id+' crop responses preserve validated field values',async()=>{
@@ -100,9 +119,10 @@ for(const provider of ['openai','claude','gemini'])test(provider+' selected pref
  const fetchImpl=async()=>Response.json(provider==='openai'?{choices:[{finish_reason:'stop',message:{content:raw}}]}:
   provider==='claude'?{stop_reason:'end_turn',content:[{type:'text',text:raw}]}:
   {candidates:[{finishReason:'STOP',content:{parts:[{text:raw}]}}]});
- const prefs=createReaderPreferences(pool,{OCR_USER_API_KEY_SECRET:'71'.repeat(32)},new URL('http://127.0.0.1:8085'),{fetchImpl});
+ const prefs=createReaderPreferences(pool,{OCR_USER_API_KEY_SECRET:'71'.repeat(32)},{fetchImpl},{required:true});
  await prefs.update('test-user',{enabled:true,apiKey:'synthetic-test-key',provider});
- const reader=await prefs.readerFor('test-user',null,{[provider]:async(signal,operation)=>{signal.throwIfAborted();limited++;return operation();}});
+ assert.equal((await prefs.get('test-user')).canProcess,true);
+ const reader=await prefs.readerFor('test-user',{[provider]:async(signal,operation)=>{signal.throwIfAborted();limited++;return operation();}});
  raw='{"value":"00123"}';
  assert.equal((await reader(new URL('./fixtures/legacy-A-preview.png',import.meta.url),'Insured ID',new AbortController().signal)).text,'00123');
  assert.equal(limited,1);

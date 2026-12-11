@@ -8,7 +8,7 @@ export function providerLimits(env,aggregate,documentSlots,parallelism){
   if(value===undefined)return [id,aggregate];
   const cap=Number(value);
   if(!Number.isInteger(cap)||cap<1||cap>4)throw Error('Provider OCR concurrency must be between 1 and 4');
-  const local=createInferenceLimiter(Math.min(cap,parallelism),documentSlots*parallelism);
+  const local=createInferenceLimiter(Math.min(cap,parallelism),documentSlots*(parallelism+(env.OCR_PAGE_FIRST==='1'?1:0)));
   return [id,(signal,execute)=>local(signal,()=>aggregate(signal,execute))];
  }));
 }

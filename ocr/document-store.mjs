@@ -1,10 +1,16 @@
 import fs from 'node:fs/promises';import path from 'node:path';
+import {visiblePages} from './progressive-results.mjs';
 import {transaction} from '../db/index.mjs';import {audit,HttpError} from '../security.mjs';
 const stamp = profile => profile ? performance.now() : 0;
 function duration(profile, key, started){
   if (profile) profile[key] = (profile[key] ?? 0) + performance.now() - started;
 }
-export function publicDocument(job){const {dir,ownerId,created,persisting,readerCheckpoint,...data}=job;return data;}
+export function publicDocument(job){const {dir,ownerId,created,persisting,readerCheckpoint,previewPages,...data}=job;return {...data,pages:visiblePages(job)};}
+export function publicProgress(job){
+  const {id,name,status,message,completed,total,pageProgress,verified,verifyTotal,pageEngines}=job;
+  return {id,name,status,message,completed,total,pageProgress,verified,verifyTotal,pageEngines,
+    previewRevision:job.previewRevision||0,partialResultsAvailable:Boolean(job.previewPages?.length||job.pages?.length)};
+}
 export function createDocumentStore(pool,runtime){
  async function create(job,bytes,actor,ctx){await transaction(pool,async c=>{
   await c.query("INSERT INTO documents(id,owner_id,name,sha256,status,result) VALUES($1,$2,$3,$4,$5,$6)",[job.id,actor.id,job.name,job.sha256,job.status,publicDocument(job)]);
@@ -28,6 +34,13 @@ export function createDocumentStore(pool,runtime){
  async function markProcessing(job){
   const result=await pool.query("UPDATE documents SET status='processing',result=jsonb_set(result,'{pipelineMode}',to_jsonb($4::text),true),updated_at=now() WHERE id=$1 AND owner_id=$2 AND status IN ('queued','processing') AND version=$3",[job.id,job.ownerId,job.version||0,job.pipelineMode||'legacy']);
   return result.rowCount===1;
+ }
+ async function publishPreviews(job,pages){
+  for(const page of pages){
+   const name=`page-${page.number}.png`;
+   const data=await fs.readFile(path.join(job.dir,name));
+   await pool.query('INSERT INTO document_assets(document_id,name,data) SELECT id,$2,$3 FROM documents WHERE id=$1 AND owner_id=$4 AND status=\'processing\' ON CONFLICT(document_id,name) DO UPDATE SET data=EXCLUDED.data',[job.id,name,data,job.ownerId]);
+  }
  }
  async function checkpoint(job,key,reading){
   if(job.pipelineMode!=='parallel-three-reader'||!/^[a-f0-9]{64}$/.test(key)||reading?.state!=='read')throw Error('Invalid OCR checkpoint');
@@ -63,5 +76,5 @@ export function createDocumentStore(pool,runtime){
   job.version=(job.version||0)+1;
  }
  async function remove(job,actor,ctx){await transaction(pool,async c=>{const r=await c.query('DELETE FROM documents WHERE id=$1 AND owner_id=$2',[job.id,actor.id]);if(r.rowCount)await audit(c,actor,'document_deleted','documents',job.id,{status:job.status},ctx);});}
- return {create,load,markProcessing,checkpoint,save,remove};
+ return {create,load,markProcessing,publishPreviews,checkpoint,save,remove};
 }

@@ -1,6 +1,6 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Claims PDF Reader API and required local Ovis inference; shared HTTPS ingress",
+  "Description": "Claims PDF Reader with external OCR providers and shared HTTPS ingress",
   "Parameters": {
     "VpcId": {
       "Type": "AWS::EC2::VPC::Id"
@@ -26,7 +26,7 @@
     },
     "RuntimeSecretArn": {
       "Type": "String",
-      "Description": "Secrets Manager JSON with DATABASE_URL and TEMPORARY_PASSWORD; AWS managed secretsmanager key"
+      "Description": "Secrets Manager JSON with DATABASE_URL, TEMPORARY_PASSWORD, OCR_USER_API_KEY_SECRET, and OCR_AI_API_KEY when OcrDefaultProvider is set"
     },
     "DatabaseSecurityGroupId": {
       "Type": "AWS::EC2::SecurityGroup::Id"
@@ -51,6 +51,15 @@
       "AllowedPattern": "[1-8]",
       "Description": "Simultaneous OCR jobs in one task. Validate latency and memory at the chosen task size."
     },
+    "OcrProfile": {
+      "Type": "String",
+      "Default": "0",
+      "AllowedValues": [
+        "0",
+        "1"
+      ],
+      "Description": "Write per-document upload, OCR, and persistence timings to CloudWatch."
+    },
     "DesiredCount": {
       "Type": "Number",
       "Default": 0,
@@ -60,10 +69,70 @@
       ],
       "Description": "Keep 0 until DB migration and admin initialization complete; exactly 1 afterwards"
     },
-    "OvisImageUri": {
+    "OcrDefaultProvider": {
       "Type": "String",
-      "AllowedPattern": ".+@sha256:[a-f0-9]{64}",
-      "Description": "Digest-pinned Ovis image built with deploy/ovis and the approved model artifacts"
+      "Default": "none",
+      "AllowedValues": [
+        "none",
+        "gemini",
+        "claude",
+        "openai"
+      ],
+      "Description": "Default external reader. When none, each user connects their own provider key."
+    },
+    "OcrApiConcurrency": {
+      "Type": "String",
+      "Default": "2",
+      "AllowedValues": [
+        "1",
+        "2",
+        "3",
+        "4"
+      ],
+      "Description": "Maximum provider requests in flight across this worker."
+    },
+    "OcrApiMinIntervalMs": {
+      "Type": "Number",
+      "Default": 0,
+      "MinValue": 0,
+      "MaxValue": 60000,
+      "Description": "Minimum milliseconds between provider request starts. Set from provider quota."
+    },
+    "OcrGeminiMinIntervalMs": {
+      "Type": "Number",
+      "Default": 4500,
+      "MinValue": 0,
+      "MaxValue": 60000,
+      "Description": "Minimum milliseconds between Gemini crop requests across the worker."
+    },
+    "OcrOpenAiModel": {
+      "Type": "String",
+      "Default": "gpt-4.1-mini",
+      "Description": "OpenAI OCR model override"
+    },
+    "OcrClaudeModel": {
+      "Type": "String",
+      "Default": "claude-sonnet-4-5",
+      "Description": "Claude OCR model override"
+    },
+    "OcrGeminiModel": {
+      "Type": "String",
+      "Default": "gemini-3.5-flash-lite",
+      "Description": "Gemini OCR model override"
+    }
+  },
+  "Conditions": {
+    "HasOcrDefaultProvider": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "OcrDefaultProvider"
+            },
+            "none"
+          ]
+        }
+      ]
     }
   },
   "Resources": {
@@ -410,16 +479,10 @@
                 }
               },
               {
-                "Name": "OCR_OVIS_ORIGIN",
-                "Value": "http://127.0.0.1:8085"
-              },
-              {
-                "Name": "OCR_OVIS_MODE",
-                "Value": "single"
-              },
-              {
-                "Name": "OCR_REQUIRE_OVIS",
-                "Value": "1"
+                "Name": "OCR_PROFILE",
+                "Value": {
+                  "Ref": "OcrProfile"
+                }
               },
               {
                 "Name": "OCR_NEURAL_THREADS",
@@ -428,6 +491,60 @@
               {
                 "Name": "OCR_FIELD_PROCESSES",
                 "Value": "2"
+              },
+              {
+                "Fn::If": [
+                  "HasOcrDefaultProvider",
+                  {
+                    "Name": "OCR_AI_PROVIDER",
+                    "Value": {
+                      "Ref": "OcrDefaultProvider"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Name": "OCR_OPENAI_MODEL",
+                "Value": {
+                  "Ref": "OcrOpenAiModel"
+                }
+              },
+              {
+                "Name": "OCR_CLAUDE_MODEL",
+                "Value": {
+                  "Ref": "OcrClaudeModel"
+                }
+              },
+              {
+                "Name": "OCR_GEMINI_MODEL",
+                "Value": {
+                  "Ref": "OcrGeminiModel"
+                }
+              },
+              {
+                "Name": "OCR_STREAM_API_VERIFICATION",
+                "Value": "1"
+              },
+              {
+                "Name": "OCR_API_CONCURRENCY",
+                "Value": {
+                  "Ref": "OcrApiConcurrency"
+                }
+              },
+              {
+                "Name": "OCR_API_MIN_INTERVAL_MS",
+                "Value": {
+                  "Ref": "OcrApiMinIntervalMs"
+                }
+              },
+              {
+                "Name": "OCR_GEMINI_MIN_INTERVAL_MS",
+                "Value": {
+                  "Ref": "OcrGeminiMinIntervalMs"
+                }
               }
             ],
             "Secrets": [
@@ -442,6 +559,26 @@
                 "ValueFrom": {
                   "Fn::Sub": "${RuntimeSecretArn}:TEMPORARY_PASSWORD::"
                 }
+              },
+              {
+                "Name": "OCR_USER_API_KEY_SECRET",
+                "ValueFrom": {
+                  "Fn::Sub": "${RuntimeSecretArn}:OCR_USER_API_KEY_SECRET::"
+                }
+              },
+              {
+                "Fn::If": [
+                  "HasOcrDefaultProvider",
+                  {
+                    "Name": "OCR_AI_API_KEY",
+                    "ValueFrom": {
+                      "Fn::Sub": "${RuntimeSecretArn}:OCR_AI_API_KEY::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
               }
             ],
             "LogConfiguration": {
@@ -467,59 +604,6 @@
               "Timeout": 8,
               "Retries": 3,
               "StartPeriod": 90
-            },
-            "DependsOn": [
-              {
-                "ContainerName": "ovis",
-                "Condition": "HEALTHY"
-              }
-            ]
-          },
-          {
-            "Name": "ovis",
-            "Image": {
-              "Ref": "OvisImageUri"
-            },
-            "Essential": true,
-            "ReadonlyRootFilesystem": true,
-            "User": "10001:10001",
-            "StartTimeout": 120,
-            "StopTimeout": 30,
-            "MountPoints": [
-              {
-                "SourceVolume": "temporary",
-                "ContainerPath": "/tmp",
-                "ReadOnly": false
-              }
-            ],
-            "LinuxParameters": {
-              "Capabilities": {
-                "Drop": [
-                  "ALL"
-                ]
-              }
-            },
-            "HealthCheck": {
-              "Command": [
-                "CMD",
-                "/opt/ovis/healthcheck.sh"
-              ],
-              "Interval": 20,
-              "Timeout": 6,
-              "Retries": 3,
-              "StartPeriod": 60
-            },
-            "LogConfiguration": {
-              "LogDriver": "awslogs",
-              "Options": {
-                "awslogs-group": {
-                  "Ref": "Logs"
-                },
-                "awslogs-region": {
-                  "Ref": "AWS::Region"
-                },
-                "awslogs-stream-prefix": "ovis"
-              }
             }
           }
         ]

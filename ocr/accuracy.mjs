@@ -99,6 +99,20 @@ export function chooseReading(label,first,second){
 }
 
 const pageEngineReadings = Symbol('pageEngineReadings');
+// Preserve the independent page evidence; never substitute the reconciled value.
+export function pageFieldReading(field, page, index, model) {
+  const [rapid, independent] = field[pageEngineReadings] ?? field.sourceReadings ?? [];
+  return {page,index,text:rapid?.text,confidence:rapid?.confidence,
+    variants:rapid?[rapid]:[],independent,ovis:model};
+}
+
+export function pageReadingsAgree(field, reading, modelReaderName) {
+  const candidate={...field};
+  applyThreeReaderComparison(candidate,reading,null,reading.page,reading.index,modelReaderName);
+  // Empty page regions need close-up evidence: absence of page OCR tokens is
+  // not proof that a small printed value is absent.
+  return candidate.ocrComparison.agreed && Boolean(candidate.value);
+}
 const optionalCloseupLabels = new Set(['Address', 'City', 'City / state', 'Payer / administrator address', 'Service description']);
 
 export function canSkipFieldCloseup(field) {
@@ -108,7 +122,7 @@ export function canSkipFieldCloseup(field) {
     Number.isFinite(reading.confidence) && reading.confidence >= 90 &&
     normalizeReading(field.label, reading.text) === field.value);
 }
-function applyThreeReaderComparison(field, reading, documentId, page, index, modelReaderName){
+export function applyThreeReaderComparison(field, reading, documentId, page, index, modelReaderName){
   const model=reading?.ovis;
   const sources=[
     {reader:'RapidOCR',text:reading?.text,durationMs:reading?.variants?.reduce((total,value)=>total+(value.durationMs??0),0),
@@ -118,12 +132,29 @@ function applyThreeReaderComparison(field, reading, documentId, page, index, mod
   ].map(({text,state,error,durationMs,...source})=>({...source,text:typeof text==='string'?text:'',
     state:state??(typeof text==='string'?'read':'unavailable'),durationMs:durationMs??null,
     error:error??(typeof text!=='string'&&!state?'missing_reading':null)}));
-  const values=sources.map(source=>normalizeReading(field.label,source.text));
-  const comparable=values.map(value=>{
+  const compareValue=value=>{
     const match=/^(\d\d\/\d\d\/)(\d\d)$/.exec(value);
     return match&&/^(?:Service date|Payment date|Creation date|Illness date|Signature date)/.test(field.label)
       ? match[1]+'20'+match[2] : value.toUpperCase();
-  });
+  };
+  const normalize=text=>normalizeReading(field.label,text);
+  const values=sources.map(source=>normalize(source.text));
+  // Use an existing close-up attempt when a library's selected crop was blank
+  // or invalid and both other readers agree. A valid competing value still requires review.
+  if (values[2] && sources.every(source=>source.state==='read')) {
+    const missing = values[0] ? 1 : 0;
+    const target = compareValue(values[2]);
+    if (!values[missing] && compareValue(values[1-missing])===target) {
+      const usableAttempts=source=>(source.attempts||[]).map(attempt=>({attempt,value:normalize(attempt.text)})).filter(entry=>entry.value);
+      const matching=usableAttempts(sources[missing]).find(entry=>entry.attempt.confidence>=90&&compareValue(entry.value)===target);
+      if (matching && !sources.slice(0,2).some(source=>usableAttempts(source).some(entry=>compareValue(entry.value)!==target))) {
+        const source=sources[missing];
+        sources[missing]={...source,text:matching.attempt.text,recoveredFromCropAttempt:true,primaryText:source.text};
+        values[missing]=matching.value;
+      }
+    }
+  }
+  const comparable=values.map(compareValue);
   const unavailable=sources.some(source=>source.state!=='read');
   const invalid=sources.some((source,index)=>source.text.trim()&&!values[index]);
   const agreed=!unavailable&&!invalid&&comparable.every(value=>value===comparable[0]);
@@ -134,8 +165,11 @@ function applyThreeReaderComparison(field, reading, documentId, page, index, mod
   field.ocrCorroborated=agreed&&Boolean(values[0]);
   field.value=agreed?values[0]:'';
   field.status=agreed?'matched':'uncertain';
+  const unavailableReason=model?.error==='http_429'?'The OCR API rate limit prevented a third reading'
+    :model?.error==='http_503'?'The OCR API was temporarily unavailable for this field'
+      :'A reader could not provide a reading';
   field.reason=agreed?`RapidOCR, Tesseract and ${modelReaderName} agree`:unavailable
-    ? 'A reader could not provide a reading' : invalid
+    ? unavailableReason : invalid
       ? 'A reading could not be validated for this field' : `RapidOCR, Tesseract and ${modelReaderName} readings disagree`;
 }
 

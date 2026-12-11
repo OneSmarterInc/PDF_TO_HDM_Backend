@@ -42,7 +42,21 @@ export function providerTransport(provider, apiKey, fetchImpl = fetch) {
   };
 }
 export function providerReader(provider, apiKey, options = {}) {
-  return createExternalCropReader(provider, apiKey, {...options,fetchImpl:providerTransport(provider,apiKey,options.fetchImpl)});
+  const ratePolicy=provider.id==='gemini'?options.geminiPacing?.():undefined;
+  const reader=createExternalCropReader(provider, apiKey, {...options,ratePolicy,fetchImpl:providerTransport(provider,apiKey,options.fetchImpl)});
+  if (ratePolicy) reader.forDocument=()=>providerReader(provider,apiKey,options);
+  return reader;
+}
+
+export function defaultProviderReader(env, limits, readerOptions = {}) {
+  const id = env.OCR_AI_PROVIDER?.trim();
+  const apiKey = env.OCR_AI_API_KEY?.trim();
+  if (!id && !apiKey) return null;
+  const provider = providerConfig(id, env);
+  if (!provider || !apiKey || /[^\x21-\x7e]/.test(apiKey)) {
+    throw Error('Configure OCR_AI_PROVIDER (openai, claude or gemini) and a valid OCR_AI_API_KEY together.');
+  }
+  return providerReader(provider, apiKey, {...readerOptions,limit:limits[id]});
 }
 export class ProviderConnectionError extends Error {
   constructor(message,code) {super(message);this.code=code;}

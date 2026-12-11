@@ -2,9 +2,13 @@
 
 A document-processing portal for uploading PDFs, reviewing automatically extracted information beside the original document, and exporting saved corrections to Excel, JSON or text.
 
-This repository owns the Django/Waitress API, PostgreSQL migrations, private Node.js OCR and export worker, and the local OvisOCR3 sidecar. The [React frontend](https://github.com/OneSmarterInc/PDF_TO_HDM_Frontend) builds and deploys separately.
+This repository owns the Django/Waitress API, PostgreSQL migrations, and the private Node.js OCR and export worker. In production, RapidOCR and Tesseract run on the worker and an API provider supplies the third reading. The [React frontend](https://github.com/OneSmarterInc/PDF_TO_HDM_Frontend) builds and deploys separately.
 
 The latest local feature, security, failure-path and browser checks are recorded in [comprehensive QA](docs/COMPREHENSIVE_QA.md).
+
+The reader now exposes provisional Tesseract fields as each page finishes, while RapidOCR, the API reader and close-up verification continue. Progress responses include a `previewRevision`; the frontend fetches a new field snapshot only when that revision changes. Pending fields are distinct from Needs review. Page previews are stored before OCR completes, and the original PDF remains available. Early results are read-only; editing and exports still require a completed document. A worker restart may temporarily remove the provisional view until extraction resumes.
+
+`OCR_PAGE_FIRST=1` separately enables the experimental page-level API comparison with disputed-field close-ups. It remains disabled by default; progressive display does not require it or reduce the existing verification requirements.
 
 **AWS handoff status:** the previously reported container and JavaScript dependency security blockers have been remediated. Historical evidence applies to the image that was scanned. Requalify each new image. Read [security remediation and release evidence](docs/SECURITY_REMEDIATION.md) and complete the AWS staging gates before public deployment. The repository does not contain production credentials or client documents.
 
@@ -15,6 +19,7 @@ Page-text OCR now has a 20-minute baseline: `OCR_PAGE_TIMEOUT_SECONDS=1200`. The
 PDF rendering has a 300-second timeout by default. Set `OCR_PDF_RENDER_TIMEOUT_SECONDS=300` in the backend task environment to make it explicit (valid range: 1–3600 seconds). This applies only to `render_pdf.py`; other OCR stages and load-balancer timeouts are separate. Rebuild and deploy the updated backend image to receive this setting, and restart the worker after later environment changes. Retry the affected PDF and check the stage-specific logs to verify whether the additional rendering time resolves the failure.
 
 - [CloudFormation template](deploy/aws-cloudformation.json): private single-task Fargate service and HTTPS load balancer. Desired count defaults to zero until preparation is complete.
+- [Production API field verification](docs/DEPLOYMENT.md#production-api-field-verification): provider credentials, outbound HTTPS and concurrency settings.
 - [Database design](docs/DATABASE_DESIGN.md): schemas, roles, migration and backup procedures.
 - [General setup](docs/DEPLOYMENT.md): runtime configuration and local operation.
 
@@ -34,7 +39,7 @@ The English OCR model is included for reproducible offline processing. Dependenc
 | `ocr/`, `models/` | Private Node worker, Python OCR helpers, and English model |
 | `excel/` | Workbook export |
 | `db/`, `deploy/` | PostgreSQL migrations and AWS configuration |
-| `deploy/ovis/` | Cache-disabled OvisOCR3 sidecar build and health probe |
+| `deploy/ovis/` | Historical local OCR benchmark assets |
 | `scripts/`, `test/`, `docs/` | Setup, verification, synthetic fixtures, and project guides |
 
 ## Local setup
@@ -65,7 +70,7 @@ npm run build
 python -m unittest discover -s test -p 'test_*.py'
 ```
 
-`node scripts/scan-image.mjs <image-tag>` scans an image and fails on high or critical findings or incomplete scan results. `node scripts/test-container.cjs` exercises Linux, PostgreSQL TLS and the Ovis sidecar using Docker. Set `TEST_IMAGE` and `TEST_OVIS_IMAGE` to the two local image tags and set `TEST_FULL_OCR=1` to include all five synthetic PDF fixtures and real Excel exports. It uses localhost port 4320 and disposable containers.
+`node scripts/scan-image.mjs <image-tag>` scans an image and fails on high or critical findings or incomplete scan results. `node scripts/test-container.cjs` exercises Linux, PostgreSQL TLS and production API OCR using Docker and a replayed provider by default. Set `TEST_IMAGE` to the local API image. For a live-provider run with all five synthetic PDFs, configure an approved test provider and set `TEST_FULL_OCR=1`. [Container test setup](docs/DEPLOYMENT.md#production-api-field-verification)
 
 Browser/infrastructure suites require an isolated `.env.qa`, QA accounts and port 4318. Optional four-page regression scripts take a local sample path through `TEST_SAMPLE_PDF`. Use the included synthetic fixtures for portable tests. Synthetic fixtures under `test/fixtures` and `demo-samples` contain generated example data. OCR fixture assertions do not guarantee perfect extraction for every possible PDF.
 

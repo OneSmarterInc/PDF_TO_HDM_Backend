@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {providerConfig,providerIds,providerReader} from '../ocr/api-providers.mjs';
 import {createInferenceLimiter} from '../ocr/ovis-ocr.mjs';
+import {createGeminiPacing} from '../ocr/gemini-pacing.mjs';
 import {applyVerification} from '../ocr/accuracy.mjs';
 import {verifyDocument} from '../ocr/auto-verify.mjs';
 
@@ -81,4 +82,56 @@ test('different providers share the concurrency cap and preserve out-of-order re
   assert.equal(result.fieldId,'page-1:field-'+index);
   assert.equal(result.reading.text,'value-'+providerIds[index]);
  }
+});
+
+test('Gemini retries temporary quota and capacity failures on the same crop',async()=>{
+ const payloads=[];
+ const read=providerReader(providerConfig('gemini'),'fake-test-key',{
+  geminiPacing:createGeminiPacing(0),
+  fetchImpl:async(_url,options)=>{
+   payloads.push(options.body);
+   if(payloads.length===1)return new Response(null,{status:429});
+   if(payloads.length===2)return new Response(null,{status:503});
+   return response('gemini','{"value":"00123"}');
+  },
+ });
+ const result=await read(crop,'Insured ID',signal);
+ assert.equal(result.text,'00123');
+ assert.equal(verify(result,read.readerName).value,'00123');
+ assert.equal(payloads.length,3);
+ assert.equal(new Set(payloads).size,1);
+});
+
+test('Gemini pacing is shared, abortable and stops a document on exhausted quota',async()=>{
+ const pacing=createGeminiPacing(25);
+ const first=pacing(), second=pacing();
+ assert.equal(await first.wait(signal),null);
+ const began=performance.now();
+ assert.equal(await second.wait(signal),null);
+ assert.ok(performance.now()-began>=18);
+ const abort=new AbortController();
+ const waiting=first.wait(abort.signal);
+ abort.abort();
+ await assert.rejects(waiting,{name:'AbortError'});
+
+ let requests=0,admissions=0;
+ const read=providerReader(providerConfig('gemini'),'fake-test-key',{
+  geminiPacing:createGeminiPacing(0),
+  limit:async(_signal,execute)=>{admissions++;return execute();},
+  fetchImpl:async()=>{
+   if(++requests===2)return response('gemini','{"value":"00123"}');
+   return Response.json({error:{details:[
+    {'@type':'type.googleapis.com/google.rpc.QuotaFailure',violations:[{quotaId:'GenerateRequestsPerDayPerProject'}]},
+   ]}},{status:429});
+  },
+ });
+ assert.equal((await read(crop,'Insured ID',signal)).error,'http_429');
+ assert.equal((await read(crop,'A later field',signal)).error,'http_429');
+ assert.equal(requests,1);
+ assert.equal(admissions,1);
+ assert.equal((await read.forDocument()(crop,'Insured ID',signal)).text,'00123');
+ assert.equal(requests,2);
+ const policy=pacing();
+ assert.equal(await policy.failure(new Response(null,{status:503,headers:{'Retry-After':'120'}}),0),false);
+ assert.equal(await policy.wait(signal),'http_503');
 });
