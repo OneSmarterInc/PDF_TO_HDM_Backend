@@ -14,7 +14,7 @@ import pypdfium2 as pdfium
 
 from PIL import Image
 
-from rapidocr_onnxruntime import RapidOCR
+from engine_cache import get_engine
 from crop_evidence import optional_cell_blank
 if detail:
     from rapid_profile import attach
@@ -27,10 +27,11 @@ if os.getenv('OCR_LIMIT_OPENCV_THREADS') == '1':
 neural_threads = os.getenv('OCR_NEURAL_THREADS')
 clock = time.perf_counter if os.getenv('OCR_PROFILE') == '1' else lambda: 0
 started = clock()
-engine=RapidOCR(intra_op_num_threads=min(2,int(neural_threads or '2')),
+engine, reused=get_engine('crop', intra_op_num_threads=min(2,int(neural_threads or '2')),
                 inter_op_num_threads=1 if neural_threads else 2)
 timings = dict(rapidCropInitMs=(clock()-started)*1000, cropRasterMs=0, cropPrepareMs=0,
                rapidCropInferenceMs=0, rapidCropCalls=0, cropEncodeAndWriteMs=0, ovisImagePrepareMs=0)
+timings['rapidCropReuseCalls'] = int(reused)
 if detail:
     timings['rapidCropImportsMs'] = imports_ms
     attach(engine, 'rapidCrop', timings)

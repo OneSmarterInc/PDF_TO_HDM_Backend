@@ -3,6 +3,52 @@ import assert from 'node:assert/strict';
 import {applyVerification} from '../ocr/accuracy.mjs';
 import {verifyDocument} from '../ocr/auto-verify.mjs';
 import {createOvisReader,createConfiguredCropReader,createInferenceLimiter,ovisDeployment,ovisMode,ovisReady} from '../ocr/ovis-ocr.mjs';
+import {serialConsumer} from '../ocr/pipeline.mjs';
+
+test('API start pacing is shared, abortable and outside the request deadline',async()=>{
+ const limit=createInferenceLimiter(2,1,30), starts=[];
+ const first=new AbortController(), cancelled=new AbortController(), third=new AbortController();
+ const one=limit(first.signal,async()=>starts.push(performance.now()));
+ const two=limit(cancelled.signal,()=>assert.fail('cancelled paced request ran'));
+ cancelled.abort(Error('cancel paced request'));
+ await assert.rejects(two);
+ await one;
+ await limit(third.signal,async()=>starts.push(performance.now()));
+ assert.ok(starts[1]-starts[0]>=20);
+});
+
+test('bounded API lanes keep out-of-order responses attached to their fields',async()=>{
+ const crop=new URL('./fixtures/legacy-A-preview.png',import.meta.url);
+ const first=Promise.withResolvers(), second=Promise.withResolvers();
+ let active=0,peak=0;
+ const done=[], results=new Map();
+ const reader=createConfiguredCropReader({
+   OCR_AI_ENDPOINT:'https://ocr.example.test/v1/chat/completions',
+   OCR_AI_MODEL:'test',OCR_AI_API_KEY:'fake-test-key',
+ },{
+   limit:createInferenceLimiter(2,0),
+   fetchImpl:async(url,options)=>{
+     const field=JSON.parse(options.body).messages[0].content[2].text;
+     peak=Math.max(peak,++active);
+     if(field==='Field: first'){first.resolve();await second.promise;}
+     if(field==='Field: second'){await first.promise;second.resolve();}
+     active--;done.push(field);
+     return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({value:field})}}]})};
+   },
+ });
+ const signal=new AbortController().signal;
+ const lanes=Array.from({length:2},()=>serialConsumer(async task=>{
+   results.set(task.id,await reader(crop,task.label,signal));
+ }));
+ const tasks=[{id:'1:0',label:'first'},{id:'2:0',label:'second'},{id:'1:1',label:'third'}];
+ tasks.forEach((task,index)=>lanes[index%2].push(task));
+ await Promise.all(lanes.map(lane=>lane.drain()));
+ assert.equal(peak,2);
+ assert.equal(done[0],'Field: second');
+ for(const task of tasks)assert.equal(results.get(task.id).text,'Field: '+task.label);
+ assert.equal(reader.isExternal,true);
+ assert.equal(createOvisReader('http://127.0.0.1:8085').isExternal,false);
+});
 
 function compare(label, rapid, tesseract, ovis, {crop=true, group='Claim', modelReaderName}={}){
   const field={label,group,value:rapid,status:'matched',alternatives:[],confidence:99,rawValue:rapid};

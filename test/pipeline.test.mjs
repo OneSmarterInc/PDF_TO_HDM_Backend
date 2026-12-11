@@ -1,5 +1,66 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {serialConsumer,streamFieldPages} from '../ocr/pipeline.mjs';
+import {serialConsumer,streamFieldPages,streamReadyFieldPages} from '../ocr/pipeline.mjs';
+import {abortable} from '../ocr/cancellation.mjs';
+
+test('first crop starts API work before the next page is available',async()=>{
+ const apiStarted=Promise.withResolvers(), apiFinished=Promise.withResolvers();
+ const events=[], consumer=serialConsumer(async crop=>{
+   events.push('api:'+crop);apiStarted.resolve();await apiFinished.promise;
+ });
+ async function* pages(){
+   yield [1];
+   await apiStarted.promise;
+   events.push('page:2');yield [2];
+ }
+ await streamReadyFieldPages(pages,2,async(fields,emit)=>{
+   consumer.push(fields[0]);emit(fields[0]);
+ },()=>{});
+ assert.deepEqual(events,['api:1','page:2']);
+ apiFinished.resolve();await consumer.drain();
+ assert.deepEqual(events,['api:1','page:2','api:2']);
+});
+
+test('streamed page producers remain bounded and preserve Tesseract order',async()=>{
+ const secondStarted=Promise.withResolvers();let active=0,peak=0;
+ const result=[];
+ async function* pages(){for(let n=1;n<=5;n++)yield [n];}
+ await streamReadyFieldPages(pages,2,async([n],emit)=>{
+   peak=Math.max(peak,++active);
+   if(n===1)await secondStarted.promise;
+   if(n===2)secondStarted.resolve();
+   emit(n);active--;
+ },value=>result.push(value));
+ assert.equal(peak,2);assert.deepEqual(result,[1,2,3,4,5]);
+});
+
+test('crop failure interrupts a wait for a later page and drains producers',async()=>{
+ const waiting=Promise.withResolvers(), never=Promise.withResolvers();
+ let closed=false;
+ async function* pages(signal){
+   try {yield [1];waiting.resolve();await abortable(never.promise,signal);}
+   finally {closed=true;}
+ }
+ await assert.rejects(streamReadyFieldPages(pages,2,async()=>{
+   await waiting.promise;throw Error('crop failed');
+ },()=>{}),/crop failed/);
+ assert.equal(closed,true);
+});
+
+test('page failure cancels an active crop and waits for its cleanup',async()=>{
+ const started=Promise.withResolvers();let cleaned=false;
+ async function* pages(){yield [1];await started.promise;throw Error('page failed');}
+ await assert.rejects(streamReadyFieldPages(pages,2,async(fields,emit,signal)=>{
+   started.resolve();
+   await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+   cleaned=true;
+ },()=>{}),/page failed/);
+ assert.equal(cleaned,true);
+});
+
+test('empty and instruction-only page streams do not start readers',async()=>{
+ async function* pages(){yield [];yield [];}
+ await streamReadyFieldPages(pages,2,()=>assert.fail('unexpected crop'),()=>assert.fail('unexpected result'));
+});
 test('streaming verification keeps crop order and drains every crop',async()=>{
  const result=[];const c=serialConsumer(async n=>{await new Promise(r=>setTimeout(r,5));result.push(n);});
  for(let n=0;n<5;n++)c.push(n);await c.drain();assert.deepEqual(result,[0,1,2,3,4]);

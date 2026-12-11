@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {performance} from 'node:perf_hooks';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const singlePrompt = 'Read the field value in this image. Copy what is visibly printed, preserving letters, digits, punctuation and leading zeros. Ignore form lines and printed field labels. Return only a JSON object with a value key. Set value to an empty string for a blank field, or null when unreadable.';
 const compositePrompt = 'Transcribe each separately bordered row. The printed ID in the left margin identifies the crop on its right. Return one JSON string value per requested ID, preserving punctuation and leading zeros. Read only pixels inside that row and ignore form labels and lines. Use an empty string for an empty crop and null if unreadable. Never copy a value between rows.';
@@ -16,8 +17,9 @@ export function ovisMode(value='single') {
 
 // Each document lane submits at most one request at a time. Waiting here keeps
 // its image off the wire and outside the inference deadline.
-export function createInferenceLimiter(concurrency, maxWaiting) {
+export function createInferenceLimiter(concurrency, maxWaiting, minIntervalMs=0) {
   let active = 0;
+  let nextStart = 0;
   const waiting = [];
 
   async function acquire(signal) {
@@ -45,6 +47,12 @@ export function createInferenceLimiter(concurrency, maxWaiting) {
     await acquire(signal);
     try {
       signal.throwIfAborted();
+      if(minIntervalMs>0){
+        const wait=Math.max(0,nextStart-performance.now());
+        nextStart=performance.now()+wait+minIntervalMs;
+        if(wait>0)await delay(wait,undefined,{signal});
+        signal.throwIfAborted();
+      }
       return await execute();
     } finally {
       const next = waiting.shift();
@@ -211,6 +219,7 @@ function createCropReader(endpoint, {model, apiKey}, {timeoutMs = 30000, reportR
 
   const read=async (crop,label,signal,observe)=>fieldResult(await timedRequest(crop,singlePrompt,'Field: '+label,['value'],signal,observe),'value');
   read.readerName=readerName;
+  read.isExternal=Boolean(apiKey);
   read.composite=async (crop,fields,signal,observe)=>{
     if(fields.length<2||fields.length>3||new Set(fields.map(field=>field.id)).size!==fields.length) throw Error('Invalid Ovis crop batch');
     const keys=fields.map(field=>field.id);
