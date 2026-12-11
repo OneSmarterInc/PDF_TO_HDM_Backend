@@ -63,6 +63,26 @@ runpy.run_path(str(script), run_name='__main__')
             original_ratio = (180 * raster_scale + 24) / (30 * raster_scale + 24)
             self.assertAlmostEqual(width / height, original_ratio, delta=0.04)
 
+            # New mode starts Tesseract from the exact same crop bytes, before
+            # either RapidOCR variant. Legacy event order above remains intact.
+            original_crops = {name: (folder / name).read_bytes() for name in
+                              ('zoom-1-0.png', 'small-zoom-1-0.png', 'ovis-zoom-1-0.png')}
+            (folder / 'fields.json').write_text(json.dumps([{**fields[0], 'parallelReaders': True}]))
+            parallel = subprocess.run(
+                [sys.executable, '-c', launcher, str(ROOT / 'ocr/verify_regions.py'),
+                 directory, str(folder / 'fields.json'), str(folder / 'parallel.json')],
+                capture_output=True, text=True, timeout=30, check=True,
+            )
+            lines = parallel.stdout.splitlines()
+            self.assertTrue(lines[0].startswith('OVIS_CROP:'))
+            self.assertTrue(lines[1].startswith('TESSERACT_CROP:'))
+            self.assertEqual(lines[2:4], ['RAPID_READ', 'RAPID_READ'])
+            self.assertTrue(lines[4].startswith('FIELD_RESULT:'))
+            for name, content in original_crops.items():
+                self.assertEqual((folder / name).read_bytes(), content)
+            self.assertEqual(json.loads((folder / 'parallel.json').read_text())[0]['text'],
+                             json.loads((folder / 'readings.json').read_text())[0]['text'])
+
             # Verify that a partial batch is flushed and its row pixels stay intact.
             fields = [{**fields[0], 'index': index, 'ovis': 'composite'} for index in range(2)]
             (folder / 'fields.json').write_text(json.dumps(fields))

@@ -44,6 +44,7 @@ import {createReaderPreferences} from './reader-preferences.mjs';
 import {traceStage,processingFailure} from './failure-diagnostics.mjs';
 import {initialPageEngines,trackPageEngine} from './engine-progress.mjs';
 import {PythonOcrPool} from './python-pool.mjs';
+import {ReaderCoordinator,parallelThreeReaderEnabled,selectPipelineMode,checkpointKey,providerLimits} from './reader-coordinator.mjs';
 
 
 
@@ -75,12 +76,14 @@ if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
   throw Error('OCR_JOB_CONCURRENCY must be an integer between 1 and 8');
 }
 const modelParallelism = modelMode === 'independent' ? 2 : 1;
+const parallelThreeReaders = parallelThreeReaderEnabled();
 const streamApiVerification = process.env.OCR_STREAM_API_VERIFICATION === '1';
-const apiParallelism = Number(process.env.OCR_API_CONCURRENCY ?? (streamApiVerification ? 2 : modelParallelism));
+const apiParallelism = Number(process.env.OCR_API_CONCURRENCY ?? (streamApiVerification||parallelThreeReaders ? 2 : modelParallelism));
 if (!Number.isInteger(apiParallelism) || apiParallelism < 1 || apiParallelism > 4) throw Error('OCR_API_CONCURRENCY must be between 1 and 4');
 const apiMinInterval = Number(process.env.OCR_API_MIN_INTERVAL_MS ?? 0);
 if(!Number.isInteger(apiMinInterval)||apiMinInterval<0||apiMinInterval>60000)throw Error('OCR_API_MIN_INTERVAL_MS must be between 0 and 60000');
 const apiLimit = createInferenceLimiter(apiParallelism, (concurrency - 1) * apiParallelism, apiMinInterval);
+const perProviderLimits=providerLimits(process.env,apiLimit,concurrency,apiParallelism);
 const modelLimit = createInferenceLimiter(modelParallelism, (concurrency - 1) * modelParallelism);
 const defaultReaderEnv = process.env.OCR_USER_API_KEY_SECRET ? {...process.env, OCR_AI_API_KEY:''} : process.env;
 const defaultModelReader = createConfiguredCropReader(defaultReaderEnv, {limit:defaultReaderEnv.OCR_AI_API_KEY?.trim()?apiLimit:modelLimit});
@@ -176,16 +179,30 @@ async function processDocument(slot, job, profile) {
     const processingBegan = now();
     let step = now();
     function recognize(file, category) {
+      tesseractSignal.throwIfAborted();
       const started = now();
       const output = category === 'tesseractPage'
         ? slot.worker.recognize(file, {}, {text:true,blocks:true})
         : slot.worker.recognize(file);
-      const pending = abortable(output, signal);
+      const pending = abortable(output, tesseractSignal);
       if (!profile) return pending;
       profile[category + 'Calls'] = (profile[category + 'Calls'] ?? 0) + 1;
       return pending.finally(() => record(profile, category + 'InferenceMs', started));
     }
 
+    const pipelineMode=selectPipelineMode(job,parallelThreeReaders);
+    job.pipelineMode=pipelineMode;
+    const coordinator=pipelineMode==='parallel-three-reader'?new ReaderCoordinator({signal,diagnostics:job.readerDiagnostics={}}):null;
+    const tesseractAbort=new AbortController();
+    const tesseractSignal=coordinator?AbortSignal.any([signal,tesseractAbort.signal]):signal;
+    let unmappedFailure=false;
+    let tesseractFailed=false;
+    const discardTesseract=async()=>{
+      tesseractFailed=true;
+      tesseractAbort.abort(new DOMException('Reader unavailable','AbortError'));
+      const worker=slot.worker;slot.worker=null;
+      await worker?.terminate().catch(()=>{});
+    };
     let failureStage='setup';
     const runJob=(file,args,options)=>traceStage(failureStage,()=>file===python?runPython(slot,args[0],args.slice(1),{...options,signal}):run(file,args,{env:pythonEnv,...options,signal}),options.timeout);
 
@@ -203,8 +220,8 @@ async function processDocument(slot, job, profile) {
       record(profile, 'claimWriteMs', step);
       if (profile) profile.processingAtMs = Date.now();
       failureStage='preferences';
-      const readWithModel = await readerPreferences.readerFor(job.ownerId, defaultModelReader);
-      const streaming = streamApiVerification && readWithModel?.isExternal;
+      const readWithModel = await readerPreferences.readerFor(job.ownerId, defaultModelReader,coordinator?perProviderLimits:undefined);
+      const streaming = Boolean(coordinator)||(streamApiVerification && readWithModel?.isExternal);
       const readerParallelism = readWithModel?.isExternal ? apiParallelism : modelParallelism;
       const modelProgress = readWithModel ? `Reading the field crops with ${readWithModel.readerName}…` : '';
       signal.throwIfAborted();
@@ -233,6 +250,11 @@ async function processDocument(slot, job, profile) {
         for(const p of job.pages)for(const f of p.fields)f.sourceCheckedValue=f.value;verifyDocument(job);
         record(profile, 'finalValidationMs', step);
         if (profile) profile.savedReviewReused = true;
+        if(coordinator){
+          coordinator.diagnostics.reusedSavedReview=true;
+          coordinator.diagnostics.verification='completed';
+          coordinator.diagnostics.phase='saving';
+        }
 
         job.status='complete';job.message='Loaded saved review for this exact PDF';return;
 
@@ -245,6 +267,7 @@ async function processDocument(slot, job, profile) {
 
       // Instruction pages already display the embedded text and have no claim
       // fields. Tesseract still supplies their existing OCR diagnostics.
+      if(coordinator)coordinator.diagnostics.phase='readers';
       const neuralPages = pages.filter(page => !isClaimInstructionPage(page.embeddedText));
       const ocrStarted = now();
       const neuralStarted = now();
@@ -274,10 +297,14 @@ async function processDocument(slot, job, profile) {
         });
       },{skip:!neuralPages.length,signal});
 
+      if(coordinator){
+        const raw=neuralTask;
+        neuralTask=coordinator.run('rapidocr',()=>raw).finally(()=>{for(const gate of neuralReady.values())gate.resolve();});
+      }
       if (profile && neuralPages.length) {
         profile.rapidPageStartMs = neuralStarted - ocrStarted;
         neuralTask = neuralTask.then(result => {
-          childTimings(profile, result.stdout);
+          if(result)childTimings(profile, result.stdout);
           return result;
         }, error => {
           profile.rapidPageExit = Number.isInteger(error.code) ? error.code : error.name;
@@ -297,7 +324,7 @@ async function processDocument(slot, job, profile) {
       if (!slot.worker) {
         const initStarted = now();
         signal.throwIfAborted();
-        slot.worker = await createWorker('eng', 1, {
+        const initializedWorker = await createWorker('eng', 1, {
           cachePath: path.join(root, 'models'), cacheMethod: 'readOnly',
           langPath: path.join(root, 'models'), gzip: false, logger: info => {
             if (slot.document && info.status === 'recognizing text') {
@@ -307,6 +334,12 @@ async function processDocument(slot, job, profile) {
             }
           },
         });
+        // A late initialization must not replace a worker belonging to a recovered job.
+        if(coordinator&&(tesseractFailed||signal.aborted)){
+          await initializedWorker.terminate().catch(()=>{});
+          signal.throwIfAborted();throw new DOMException('Reader timed out','TimeoutError');
+        }
+        slot.worker=initializedWorker;
         record(profile, 'tesseractInitMs', initStarted);
         signal.throwIfAborted();
       }
@@ -314,12 +347,13 @@ async function processDocument(slot, job, profile) {
       const results=[];
 
       for(const page of pages) {
+        tesseractSignal.throwIfAborted();
 
         job.pageProgress=0;
         Object.assign(job.pageEngines.tesseract,{page:page.number,total:pages.length,percent:0});
 
         const parametersStarted = now();
-        await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'3',preserve_interword_spaces:'1'}),signal);
+        await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'3',preserve_interword_spaces:'1'}),tesseractSignal);
         record(profile, 'tesseractPageParametersMs', parametersStarted);
 
         const {data} = await recognize(path.join(job.dir,`page-${page.number}.png`),'tesseractPage');
@@ -333,6 +367,15 @@ async function processDocument(slot, job, profile) {
 
       }),{signal});
 
+      if(coordinator){
+        const raw=tesseractTask;
+        tesseractTask=coordinator.run('tesseract',()=>raw,{
+          timeoutMs:pageOcrTimeoutMs(pages.length),
+          onTimeout:discardTesseract,
+        }).then(async result=>{
+          if(result===undefined)await discardTesseract();return result;
+        }).finally(()=>{for(const gate of tessReady.values())gate.resolve();});
+      }
       if (profile) tesseractTask = tesseractTask.finally(() => {profile.tesseractPageEndMs = now() - ocrStarted;});
       const pagesFinished=Promise.all([neuralTask,tesseractTask]).then(()=>{
       timed('pageOcrMs');
@@ -367,14 +410,23 @@ async function processDocument(slot, job, profile) {
       } : undefined;
       if (profile) profile.pageReconciliationMs = 0;
       for(const page of pages){
-        const [,data]=await abortable(Promise.all([neuralReady.get(page.number).promise,tessReady.get(page.number).promise]),readySignal);
+        const [,pageData]=await abortable(Promise.all([neuralReady.get(page.number).promise,tessReady.get(page.number).promise]),readySignal);
+        let data=pageData;
+        let neural;
+        if(coordinator){
+          try{
+            neural=isClaimInstructionPage(page.embeddedText)?[]:JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
+            if(!Array.isArray(neural)||neural.some(t=>typeof t.text!=='string'||!t.bbox||!Number.isFinite(t.confidence)||!['x0','x1','y0','y1'].every(k=>Number.isFinite(t.bbox[k]))))throw Error('Invalid neural page output');
+          }catch(error){coordinator.fail('rapidocr',error);neural=[];unmappedFailure=true;}
+          if(!data){data={text:neural.map(token=>token.text).join('\n'),blocks:[],confidence:0};}
+        }
 
         step = now();
         const organized = organize(data,page);
         record(profile, 'fieldOrganizationMs', step);
 
         step = now();
-        const neural=isClaimInstructionPage(page.embeddedText) ? [] :
+        neural??=isClaimInstructionPage(page.embeddedText) ? [] :
           JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
 
         record(profile, 'rapidOutputReadMs', step);
@@ -391,7 +443,8 @@ async function processDocument(slot, job, profile) {
         job.completed = page.number;
         const fields=organized.fields.flatMap((field,index)=>
           selectiveCloseups && canSkipFieldCloseup(field) ? [] :
-          [{page:page.number,index,label:field.label,bbox:field.bbox,...(readWithModel?{ovis:modelMode}:{})}]);
+          [{page:page.number,index,label:field.label,bbox:field.bbox,...(readWithModel?{ovis:modelMode}:{}),...(coordinator?{parallelReaders:true}:{})}]);
+        coordinator?.register(fields);
         pending.push(...fields);
         job.verifyTotal=pending.length;
         if(profile)profile.cropFieldsRequested=pending.length;
@@ -411,15 +464,34 @@ async function processDocument(slot, job, profile) {
         job.verified=0;job.verifyTotal=pending.length;
 
         const readings=[];
+        const rapidReadings=new Map();
         const ovisReadings=new Map();
         const ovisRequests=profile?[]:null;
         let ovisCompleted=0;
         const cropKey=({page,index})=>page+':'+index;
         const profileRequest=profile ? request=>ovisRequests.push(request) : undefined;
         const cropLabel=crop=>job.pages.find(page=>page.number===crop.page).fields[crop.index].label;
-        const readOne=crop=>traceStage('model',()=>readWithModel(path.join(job.dir,crop.file),cropLabel(crop),signal,profile ? request=>profileRequest({...request,readyWaitMs:request.start-crop.readyAt}) : undefined));
+        const readOne=async crop=>{
+          const perform=()=>traceStage('model',()=>readWithModel(path.join(job.dir,crop.file),cropLabel(crop),signal,profile ? request=>profileRequest({...request,readyWaitMs:request.start-crop.readyAt}) : undefined));
+          if(!coordinator)return perform();
+          const bytes=await fs.readFile(path.join(job.dir,crop.file)).catch(()=>null);
+          const key=bytes?checkpointKey({...crop,label:cropLabel(crop),readerName:readWithModel.checkpointIdentity||readWithModel.readerName,bytes}):null;
+          const previous=key&&job.readerCheckpoint?.[key];
+          if(previous?.state==='read'&&typeof previous.text==='string'){
+            coordinator.diagnostics.readers.ai.reusedFields++;
+            return previous;
+          }
+          coordinator.diagnostics.readers.ai.requestCount++;
+          const result=await coordinator.run('ai',perform)||{state:'unavailable',error:'request_failed'};
+          if(key&&result.state==='read'){
+            try{await traceStage('persistence',()=>store.checkpoint(job,key,result));}
+            catch(error){slot.controller.abort(error);throw error;}
+          }
+          return result;
+        };
         const saveModelReading=(crop,result)=>{
           if(ovisReadings.has(cropKey(crop)))throw Error('Duplicate model field response');
+          coordinator?.field('ai',crop,result);
           ovisReadings.set(cropKey(crop),result);
           ovisCompleted++;
           if(job.message===modelProgress) job.verified=ovisCompleted;
@@ -440,17 +512,18 @@ async function processDocument(slot, job, profile) {
         })):[];
         let nextModelLane=0;
 
-        const consumer=serialConsumer(async reading=>{
+        const readTesseractCrop=async reading=>{
 
           signal.throwIfAborted();
 
           // Keep the retained Tesseract worker's page-before-crop order and parameters.
           await tesseractTask;
+          if(coordinator&&tesseractFailed)throw Error('Tesseract page reader unavailable');
           const page = job.pages.find(p=>p.number===reading.page);
           const field = page?.fields[reading.index];
           const hospitalState = field?.label === 'State' && needsHospitalCropRetry(page,field);
           let parametersStarted = now();
-          await abortable(slot.worker.setParameters({tessedit_pageseg_mode:reading.single&&!hospitalState?'7':'6',preserve_interword_spaces:'1'}),signal);
+          await abortable(slot.worker.setParameters({tessedit_pageseg_mode:reading.single&&!hospitalState?'7':'6',preserve_interword_spaces:'1'}),tesseractSignal);
           record(profile, 'tesseractCropParametersMs', parametersStarted);
 
           const tesseractStarted=performance.now();
@@ -460,7 +533,7 @@ async function processDocument(slot, job, profile) {
           const needsMoreEvidence = data.confidence<90 || (hospitalState && !normalizeReading(field.label,data.text));
           if(reading.single&&needsMoreEvidence){
             parametersStarted = now();
-            await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'8'}),signal);
+            await abortable(slot.worker.setParameters({tessedit_pageseg_mode:'8'}),tesseractSignal);
             record(profile, 'tesseractCropRetryParametersMs', parametersStarted);
             const retry=await recognize(path.join(job.dir,reading.cropFile),'tesseractCropRetry');
             reading.independentAttempts=[reading.independent,{text:retry.data.text,confidence:retry.data.confidence}];
@@ -472,7 +545,7 @@ async function processDocument(slot, job, profile) {
             reading.independentAttempts??=[reading.independent];
             for(const mode of ['7','8']){
               parametersStarted = now();
-              await abortable(slot.worker.setParameters({tessedit_pageseg_mode:mode}),signal);
+              await abortable(slot.worker.setParameters({tessedit_pageseg_mode:mode}),tesseractSignal);
               record(profile, 'tesseractCropRetryParametersMs', parametersStarted);
               const retry=await recognize(path.join(job.dir,reading.smallCropFile),'tesseractCropRetry');
               const candidate={text:retry.data.text,confidence:retry.data.confidence};reading.independentAttempts.push(candidate);
@@ -480,8 +553,20 @@ async function processDocument(slot, job, profile) {
             }
           }
           reading.independent.durationMs=performance.now()-tesseractStarted;
+        };
+        const consumer=serialConsumer(async reading=>{
+          if(coordinator){
+            const attempt={...reading};
+            const completed=await coordinator.run('tesseract',async()=>{await readTesseractCrop(attempt);return true;},{
+              timeoutMs:pageOcrTimeoutMs(1),
+              onTimeout:discardTesseract,
+            });
+            if(completed)Object.assign(reading,attempt);
+            else {await discardTesseract();reading.independent={...attempt.independent,state:'unavailable',error:'reader_failed'};reading.independentAttempts=attempt.independentAttempts;}
+            coordinator.field('tesseract',reading,reading.independent);
+            coordinator.diagnostics.readers.tesseract.retryCount+=Math.max(0,(reading.independentAttempts?.length||1)-1);
+          }else await readTesseractCrop(reading);
           readings.push(reading);job.verified=readings.length;job.verifyTotal=pending.length;
-
         });
 
         const parallelism = fieldProcesses;
@@ -489,11 +574,12 @@ async function processDocument(slot, job, profile) {
         let verificationError;
         try {
           await stream(streaming ? preparePages : batches, parallelism, async (fields, emit, pageSignal) => {
+            const produce=async()=>{
             if(verificationStarted===undefined)job.message='Zooming in and checking each field against two close-up readings…';
             verificationStarted??=now();
             verificationWallStarted??=Date.now();
             const page = fields[0].page;
-            const expected=new Set(fields.map(cropKey)), seenModel=new Set(), seenReading=new Set();
+            const expected=new Set(fields.map(cropKey)), seenModel=new Set(), seenReading=new Set(), seenTess=new Set();
             const checkMapping=(crop,seen)=>{
               const key=cropKey(crop);
               if(!expected.has(key)||seen.has(key))throw Error('Invalid or duplicate field response mapping');
@@ -526,11 +612,21 @@ async function processDocument(slot, job, profile) {
                     modelLanes[nextModelLane++%modelLanes.length].push(task);
                     continue;
                   }
+                  if(coordinator&&line.startsWith('TESSERACT_CROP:')){
+                    const crop=JSON.parse(line.slice(15));
+                    checkMapping(crop,seenTess);
+                    emit(crop);continue;
+                  }
                   if (!line.startsWith('FIELD_RESULT:')) continue;
                   const reading = JSON.parse(line.slice(13));
                   checkMapping(reading,seenReading);
                   streamed.push([reading.page, reading.index]);
-                  emit(reading);
+                  if(coordinator){
+                    if(typeof reading.text!=='string'||!Number.isFinite(reading.confidence)||!Array.isArray(reading.variants)||
+                      reading.variants.some(v=>typeof v.text!=='string'||!Number.isFinite(v.confidence)))throw Error('Malformed field reading');
+                    rapidReadings.set(cropKey(reading),reading);
+                    coordinator.field('rapidocr',reading,reading);
+                  }else emit(reading);
                 } catch (error) { streamError = error; }
               }
             });
@@ -543,6 +639,9 @@ async function processDocument(slot, job, profile) {
               reading.page !== streamed[index][0] || reading.index !== streamed[index][1])) {
               throw Error('Incomplete field verification stream');
             }
+            };
+            if(coordinator)await coordinator.run('rapidocr',produce);
+            else await produce();
           }, reading => consumer.push(reading));
         } catch (error) {
           verificationError = error;
@@ -554,6 +653,15 @@ async function processDocument(slot, job, profile) {
           slot.controller.abort(error);
           return {error};
         });
+        if(coordinator){
+          const tess=new Map(readings.map(reading=>[cropKey(reading),reading]));
+          readings.length=0;
+          for(const field of pending){
+            const independent=tess.get(cropKey(field));
+            readings.push({...field,variants:[],...rapidReadings.get(cropKey(field)),
+              independent:independent?.independent,independentAttempts:independent?.independentAttempts});
+          }
+        }
         const librariesFinished=now();
 
         if(modelLanes.length){
@@ -590,9 +698,12 @@ async function processDocument(slot, job, profile) {
           record(profile, 'ovisWaitAfterLibrariesMs', step);
         }
         if(verificationError||libraryResult?.error) throw verificationError??libraryResult.error;
+        coordinator?.finish();
+        if(coordinator)coordinator.diagnostics.comparison='running';
         step = now();
-        applyVerification(job.pages,readings,{compareOvis:Boolean(readWithModel),modelReaderName:readWithModel?.readerName,documentId:job.id});
+        applyVerification(job.pages,readings,{compareOvis:Boolean(coordinator||readWithModel),modelReaderName:readWithModel?.readerName||'AI reader',documentId:job.id});
         record(profile, 'cropReconciliationMs', step);
+        if(coordinator)coordinator.diagnostics.comparison='completed';
 
       }
 
@@ -601,6 +712,7 @@ async function processDocument(slot, job, profile) {
       job.timings.fieldVerificationMs=verificationWallStarted===undefined?0:Date.now()-verificationWallStarted;
       step = now();
 
+      if(coordinator){coordinator.diagnostics.phase='checkboxes';coordinator.diagnostics.checkboxes='running';}
       const checkRequests=job.pages.flatMap(p=>(p.checkboxRequests||[]).map(r=>({...r,page:p.number})));
 
       if(checkRequests.length){
@@ -619,11 +731,14 @@ async function processDocument(slot, job, profile) {
       }
 
       record(profile, 'checkboxMs', step);
+      if(coordinator){coordinator.diagnostics.checkboxes='completed';coordinator.diagnostics.phase='verification';coordinator.diagnostics.verification='running';}
       timed('checkboxMs');job.timings.totalMs=Date.now()-began;
 
       step = now();
       failureStage='validation';
-      signal.throwIfAborted();job.message='Running automatic verification…';verifyDocument(job);job.status = 'complete'; job.message='All pages processed';
+      signal.throwIfAborted();job.message='Running automatic verification…';verifyDocument(job);
+      if(coordinator){coordinator.diagnostics.verification='completed';if(unmappedFailure)throw Error('A failed page could not be mapped safely');coordinator.diagnostics.phase='saving';}
+      job.status = 'complete'; job.message='All pages processed';
       record(profile, 'finalValidationMs', step);
 
     } catch(e) {
@@ -646,15 +761,21 @@ async function processDocument(slot, job, profile) {
       if (signal.aborted || job.status === 'error') await releaseEngine(slot);
       if (!job.cancelled) {
         job.persisting = true;
+        if(coordinator)coordinator.diagnostics.persistence='running';
         try {
           const actorLookup = now();
           const actor = (await pool.query('SELECT id,username,role FROM users WHERE id=$1', [job.ownerId])).rows[0];
           record(profile, 'persistenceActorLookupMs', actorLookup);
           const action = {complete:'document_processed',queued:'document_interrupted',error:'document_failed'}[job.status];
           await store.save(job, actor, action, {status:job.status}, {}, job.status === 'complete', profile);
+          if(coordinator){coordinator.diagnostics.persistence='completed';coordinator.diagnostics.phase=job.status==='complete'?'complete':'failed';}
           if (profile && job.status === 'complete') profile.assetsReadyAtMs = Date.now();
         } catch (error) {
           console.error('Persistence failed:',JSON.stringify(processingFailure(error,{documentId:job.id,stage:'persistence',elapsedMs:Date.now()-began}).diagnostic));
+          if(coordinator){
+            coordinator.diagnostics.persistence='failed';coordinator.diagnostics.phase='persistence_failed';
+            job.status='processing';job.message='Saving results was interrupted; processing will resume.';
+          }
           // Recovery reads the durable row and retries work whose save did not commit.
           slot.retryLater = true;
         } finally {

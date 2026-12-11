@@ -220,6 +220,7 @@ function createCropReader(endpoint, {model, apiKey}, {timeoutMs = 30000, reportR
   const read=async (crop,label,signal,observe)=>fieldResult(await timedRequest(crop,singlePrompt,'Field: '+label,['value'],signal,observe),'value');
   read.readerName=readerName;
   read.isExternal=Boolean(apiKey);
+  read.checkpointIdentity=JSON.stringify(['crop-protocol-v1',endpoint.href,model,singlePrompt,compositePrompt]);
   read.composite=async (crop,fields,signal,observe)=>{
     if(fields.length<2||fields.length>3||new Set(fields.map(field=>field.id)).size!==fields.length) throw Error('Invalid Ovis crop batch');
     const keys=fields.map(field=>field.id);

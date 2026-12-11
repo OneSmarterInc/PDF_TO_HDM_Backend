@@ -90,3 +90,21 @@ test('Gemini defaults to the current replacement with compatible thinking parame
  assert.deepEqual(body.generationConfig.thinkingConfig,{thinkingLevel:'minimal'});
  assert.ok(body.generationConfig.maxOutputTokens>=1024);
 });
+
+for(const provider of ['openai','claude','gemini'])test(provider+' selected preference uses the coordinator cap without changing validated evidence',async()=>{
+ let saved,limited=0,raw='OK';
+ const pool={async query(sql,args){
+  if(sql.startsWith('SELECT'))return {rows:saved?[saved]:[]};
+  if(sql.startsWith('INSERT'))saved={enabled:args[1],encrypted_key:args[2],provider:args[3]};
+ }};
+ const fetchImpl=async()=>Response.json(provider==='openai'?{choices:[{finish_reason:'stop',message:{content:raw}}]}:
+  provider==='claude'?{stop_reason:'end_turn',content:[{type:'text',text:raw}]}:
+  {candidates:[{finishReason:'STOP',content:{parts:[{text:raw}]}}]});
+ const prefs=createReaderPreferences(pool,{OCR_USER_API_KEY_SECRET:'71'.repeat(32)},new URL('http://127.0.0.1:8085'),{fetchImpl});
+ await prefs.update('test-user',{enabled:true,apiKey:'synthetic-test-key',provider});
+ const reader=await prefs.readerFor('test-user',null,{[provider]:async(signal,operation)=>{signal.throwIfAborted();limited++;return operation();}});
+ raw='{"value":"00123"}';
+ assert.equal((await reader(new URL('./fixtures/legacy-A-preview.png',import.meta.url),'Insured ID',new AbortController().signal)).text,'00123');
+ assert.equal(limited,1);
+ assert.ok(!reader.checkpointIdentity.includes('synthetic-test-key'));
+});

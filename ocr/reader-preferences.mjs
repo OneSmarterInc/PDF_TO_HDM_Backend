@@ -65,11 +65,12 @@ export function createReaderPreferences(pool, env, localOrigin, readerOptions = 
       await pool.query('DELETE FROM user_ocr_preferences WHERE user_id=$1',[userId]);
       return publicSettings(userId);
     },
-    async readerFor(userId,localReader) {
+    async readerFor(userId,localReader,limits) {
       if (!available) return localReader;
       const row = await lookup(userId);
       const apiKey = row?.enabled ? decrypt(userId,row) : null;
-      return apiKey ? providerReader(providerConfig(row.provider,env),apiKey,readerOptions) : localReader;
+      return apiKey ? providerReader(providerConfig(row.provider,env),apiKey,
+        {...readerOptions,...(limits?{limit:limits[row.provider]}:{})}) : localReader;
     },
   };
 }

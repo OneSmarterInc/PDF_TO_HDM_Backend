@@ -168,7 +168,10 @@ class DocumentContracts(SimpleTestCase):
     def test_batch_retry_preserves_the_document_id_when_worker_is_down(self):
         job_id, owner_id = uuid.uuid4(), uuid.uuid4()
         request = self.factory.post(f'/api/documents/{job_id}/retry')
-        database_rows = [{'name': 'claim.pdf', 'status': 'error'}, {'count': 0, 'owner_count': 0}, {'id': job_id}]
+        checkpoint = {'a'*64: {'state': 'read', 'text': 'synthetic'}}
+        database_rows = [{'name': 'claim.pdf', 'status': 'error',
+                          'result': {'pipelineMode': 'parallel-three-reader', 'readerCheckpoint': checkpoint}},
+                         {'count': 0, 'owner_count': 0}, {'id': job_id}]
         with (
             patch.object(documents.transaction, 'atomic', side_effect=nullcontext),
             patch.object(documents, 'one', side_effect=database_rows) as one,
@@ -181,6 +184,17 @@ class DocumentContracts(SimpleTestCase):
         self.assertEqual(json.loads(response.content), {'id': str(job_id)})
         self.assertIn("status='error'", one.call_args.args[0])
         self.assertEqual(one.call_args.args[1][1:], [job_id, owner_id])
+        reset = documents.decoded(one.call_args.args[1][0])
+        self.assertEqual(reset['pipelineMode'], 'parallel-three-reader')
+        self.assertEqual(reset['readerCheckpoint'], checkpoint)
+
+    def test_internal_reader_checkpoints_are_not_public(self):
+        row = {'id': uuid.uuid4(), 'name': 'claim.pdf', 'sha256': 'a'*64,
+               'status': 'processing', 'version': 0,
+               'result': {'pipelineMode': 'parallel-three-reader', 'readerCheckpoint': {'private': 'evidence'}}}
+        public = documents.document(row)
+        self.assertNotIn('readerCheckpoint', public)
+        self.assertEqual(public['pipelineMode'], 'parallel-three-reader')
 
     def test_owner_limit_preserves_capacity_for_other_members(self):
         owner_id = uuid.uuid4()

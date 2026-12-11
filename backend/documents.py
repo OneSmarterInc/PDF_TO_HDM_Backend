@@ -52,6 +52,7 @@ def list_documents(request, owner_id):
 
 def document(row):
     data=decoded(row['result'])
+    data.pop('readerCheckpoint', None)
     data.update(id=str(row['id']),name=row['name'],sha256=row['sha256'],status=row['status'],version=row['version'])
     if row.get('batch_id'):
         data['batch_id'] = str(row['batch_id'])
@@ -178,6 +179,10 @@ def documents(request,actor,suffix=''):
             reset = {'id': str(job_id), 'name': row['name'], 'status': 'queued',
                      'message': 'Waiting to process…', 'pages': [], 'completed': 0, 'total': 0,
                      'pageProgress': 0, 'forceFreshOcr': True}
+            previous = decoded(row['result'])
+            for key in ('pipelineMode', 'readerCheckpoint'):
+                if key in previous:
+                    reset[key] = previous[key]
             updated = one("""UPDATE documents SET status='queued',result=%s,version=version+1,updated_at=now()
                              WHERE id=%s AND owner_id=%s AND status='error' RETURNING id""",
                           [encoded(reset), job_id, actor['id']])

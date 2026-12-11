@@ -177,6 +177,24 @@ for job in jobs:
     single=not any(word in job['label'].lower() for word in ['provider','facility','address','plan']) or 'NPI' in job['label']
     timings['cropPrepareMs'] += (clock()-started)*1000
 
+    def prepare_tesseract_crop():
+        started = clock()
+        cv2.imwrite(str(folder/crop_file),cv2.copyMakeBorder(gray,20,20,20,20,cv2.BORDER_CONSTANT,value=255))
+
+        reading={'page':number,'index':job['index'],'cropFile':crop_file,'single':single,'blankEvidence':bool(blank_evidence)}
+
+        small_file='small-'+crop_file
+        padded_gray=cv2.copyMakeBorder(gray,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
+        cv2.imwrite(str(folder/small_file),cv2.resize(padded_gray,None,fx=.5,fy=.5,interpolation=cv2.INTER_AREA))
+        timings['cropEncodeAndWriteMs'] += (clock()-started)*1000
+        reading['smallCropFile']=small_file
+        return reading
+
+    tess_crop = None
+    if job.get('parallelReaders'):
+        tess_crop = prepare_tesseract_crop()
+        print('TESSERACT_CROP:'+json.dumps(tess_crop),flush=True)
+
     variants=[]
 
     for variant in [original_gray,gray]:
@@ -196,16 +214,8 @@ for job in jobs:
                          'confidence':min([float(r[1])*100 for r in readings],default=0),
                          **({'durationMs':(time.perf_counter()-variant_started)*1000} if job.get('ovis') else {})})
 
-    started = clock()
-    cv2.imwrite(str(folder/crop_file),cv2.copyMakeBorder(gray,20,20,20,20,cv2.BORDER_CONSTANT,value=255))
-
-    reading={'page':number,'index':job['index'],**variants[1],'variants':variants,'cropFile':crop_file,'single':single,'blankEvidence':bool(blank_evidence)}
-
-    small_file='small-'+crop_file
-    padded_gray=cv2.copyMakeBorder(gray,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
-    cv2.imwrite(str(folder/small_file),cv2.resize(padded_gray,None,fx=.5,fy=.5,interpolation=cv2.INTER_AREA))
-    timings['cropEncodeAndWriteMs'] += (clock()-started)*1000
-    reading['smallCropFile']=small_file
+    reading = tess_crop if job.get('parallelReaders') else prepare_tesseract_crop()
+    reading.update(**variants[1],variants=variants)
     out.append(reading)
 
     print('FIELD_RESULT:'+json.dumps(reading),flush=True)
