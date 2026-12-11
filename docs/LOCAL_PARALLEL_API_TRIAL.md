@@ -156,6 +156,27 @@ and existing verification cases.
 
 ## Local configuration
 
+### Provider compatibility follow-up
+
+OpenAI, Claude and Gemini all use the same external-reader streaming,
+concurrency, pacing and three-reader comparison path. The provider adapters
+translate authentication, image payloads and responses to/from the native
+provider APIs; the verification rules do not branch by provider.
+
+The provider/pipeline regression subset passed 41 tests, including a new
+three-provider matrix for agreement, disagreement, blank/null/malformed/
+duplicate/truncated responses and HTTP 401, 429 and 503. A mixed-provider
+concurrency test also verified the shared cap and out-of-order response
+mapping. These are simulated-response tests; only Gemini was exercised with
+a live key in the benchmark above.
+
+The selected key must have access to the configured vision model. Model
+overrides are `OCR_OPENAI_MODEL`, `OCR_CLAUDE_MODEL` and `OCR_GEMINI_MODEL`;
+a key alone does not select an arbitrary model or add a new provider.
+Request pacing is shared across providers in this worker and is not automatic
+quota discovery. The 4,500 ms example is based on the supplied Gemini quota,
+not a guarantee for every OpenAI, Claude or Gemini account.
+
 The trial remains opt-in. Restart the OCR worker after changing its environment:
 
 ```dotenv
