@@ -31,7 +31,7 @@ Additional digital/scanned/skewed synthetic fixtures completed with no incorrect
 Backend-only release; no frontend changes or database migration.
 
 - No new required environment variables.
-- If `OCR_PERSISTENT_WORKERS=0` is explicitly configured, set it to `1` to enable model reuse. Unset now defaults to `1`.
+- Historical speed tests used `OCR_PERSISTENT_WORKERS=1`. For OOM recovery, do not enable model reuse merely for speed: follow [AWS recovery and memory limits](aws-recovery-memory.md), which recommends testing `OCR_PERSISTENT_WORKERS=0` and `OCR_RAPID_MAX_PROCESSES=1`.
 - Retain `OCR_FIELD_SEQUENCE=1` for progressive completed-field publication.
 - `OCR_PROFILE=1` is recommended temporarily for the first AWS comparison to record stage timings. It is not required for extraction.
 - Verify actual task CPU/memory allocation and throttling; repository template defaults do not prove the running task's allocation. Increasing task size is not part of this code change.

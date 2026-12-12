@@ -16,13 +16,16 @@ export function verifyDocument(doc){
    if(f.value&&strict.test(f.label)&&!normalizeReading(f.label,f.value))fail('format','Value does not match the expected format or checksum.');
    if(f.kind==='checkbox'){
     const options=f.options||[],selected=options.filter(o=>o.state==='selected');
-    if(!options.length||options.some(o=>o.state==='uncertain')||selected.length>1||f.value!==(selected[0]?.label||'None selected'))fail('checkbox','Checkbox marks or selection are ambiguous.');
+    if(!options.length||options.some(o=>!['selected','unselected'].includes(o.state))||selected.length>1||f.value!==(selected[0]?.label||'None selected'))fail('checkbox','Checkbox marks or selection are ambiguous.');
    }else if(f.value&&(!f.reviewed||f.manuallyConfirmed)&&!f.ocrCorroborated&&!['matched','consistent'].includes(f.status))fail('corroboration','The value lacks agreement between readings; format alone is not enough.');
    if(f.userEdited&&f.value!==(f.sourceCheckedValue??f.originalValue??f.rawValue??''))fail('source_difference','Saved correction differs from the source reading. Automatic checks cannot confirm this change against the PDF.');
    f.verification={status:messages.length?'attention':'passed',messages};if(!messages.length)passed++;
   });
   const required=p.type==='Professional claim'?['Patient name','Insured ID','Total charge']:p.type==='Hospital claim'?['Patient name','Total charges']:p.type==='Payment explanation'?['Check amount']:[];
-  for(const label of required){const i=fields.findIndex(f=>f.label===label);if(i<0||!fields[i].value)issue(i<0?null:i,'missing','Missing '+label+' needed for this portal’s verification.');}
+  for(const label of required){const i=fields.findIndex(f=>f.label===label);if(i<0||!fields[i].value){
+   const hasReading=i>=0&&fields[i].ocrComparison?.readings?.some(r=>r.text?.trim());
+   issue(i<0?null:i,'missing',hasReading?label+' has readings but no verified value yet.': 'Missing '+label+' needed for this portal’s verification.');
+  }}
   if(/^(Professional|Hospital) claim$/.test(p.type)){
    const total=fields.findIndex(f=>/^Total charges?$/.test(f.label));const lines=p.serviceLines||[];
    if(!lines.length)issue(null,'services','No service lines were extracted.');

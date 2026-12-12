@@ -162,7 +162,13 @@ for job in jobs:
 
     for k in range(1,cc):
 
-        if any(t in job['label'].lower() for t in ['charge','amount','balance','date of birth','days / units']) and ss[k,cv2.CC_STAT_WIDTH]<=max(2,round(width/page_width*.5)):
+        # A thin internal stroke may be a digit 1, not a separator. Restrict
+        # this extra cleanup to the crop edges for text/date/unit cells;
+        # retain the existing cents-column cleanup for monetary cells.
+        edge_margin=max(2,gray.shape[1]*.1)
+        edge=ss[k,cv2.CC_STAT_LEFT]<=edge_margin or ss[k,cv2.CC_STAT_LEFT]+ss[k,cv2.CC_STAT_WIDTH]>=gray.shape[1]-edge_margin
+        money=any(t in job['label'].lower() for t in ['charge','amount','balance'])
+        if (money or (edge and ss[k,cv2.CC_STAT_HEIGHT]>=gray.shape[0]*.8)) and ss[k,cv2.CC_STAT_WIDTH]<=max(2,round(width/page_width*.5)):
 
             gray[cv2.dilate((ll==k).astype(np.uint8),np.ones((1,3),np.uint8))>0]=255
 
