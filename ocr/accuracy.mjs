@@ -122,13 +122,14 @@ export function canSkipFieldCloseup(field) {
     Number.isFinite(reading.confidence) && reading.confidence >= 90 &&
     normalizeReading(field.label, reading.text) === field.value);
 }
-export function applyThreeReaderComparison(field, reading, documentId, page, index, modelReaderName){
+export function applyThreeReaderComparison(field, reading, documentId, page, index, modelReaderName, {twoReaders=false}={}){
   const model=reading?.ovis;
+  const readerNames=twoReaders?'RapidOCR and Tesseract':`RapidOCR, Tesseract and ${modelReaderName}`;
   const sources=[
     {reader:'RapidOCR',text:reading?.text,durationMs:reading?.variants?.reduce((total,value)=>total+(value.durationMs??0),0),
       attempts:reading?.variants},
     {reader:'Tesseract',...reading?.independent,attempts:reading?.independentAttempts},
-    {reader:modelReaderName,...model},
+    ...(twoReaders?[]:[{reader:modelReaderName,...model}]),
   ].map(({text,state,error,durationMs,...source})=>({...source,text:typeof text==='string'?text:'',
     state:state??(typeof text==='string'?'read':'unavailable'),durationMs:durationMs??null,
     error:error??(typeof text!=='string'&&!state?'missing_reading':null)}));
@@ -168,12 +169,12 @@ export function applyThreeReaderComparison(field, reading, documentId, page, ind
   const unavailableReason=model?.error==='http_429'?'The OCR API rate limit prevented a third reading'
     :model?.error==='http_503'?'The OCR API was temporarily unavailable for this field'
       :'A reader could not provide a reading';
-  field.reason=agreed?`RapidOCR, Tesseract and ${modelReaderName} agree`:unavailable
+  field.reason=agreed?`${readerNames} agree`:unavailable
     ? unavailableReason : invalid
-      ? 'A reading could not be validated for this field' : `RapidOCR, Tesseract and ${modelReaderName} readings disagree`;
+      ? 'A reading could not be validated for this field' : `${readerNames} readings disagree`;
 }
 
-export function applyVerification(pages,readings,{compareOvis=false,documentId,modelReaderName='OvisOCR3'}={}){
+export function applyVerification(pages,readings,{compareOvis=false,twoReaders=false,documentId,modelReaderName='OvisOCR3'}={}){
   for(const r of readings){
     const page=pages.find(p=>p.number===r.page);
     const field=page?.fields[r.index];if(!field)continue;
@@ -229,7 +230,7 @@ export function applyVerification(pages,readings,{compareOvis=false,documentId,m
     }
     if(byPage){
       const byIndex=new Map((byPage.get(page.number)||[]).map(reading=>[reading.index,reading]));
-      for(const [index,field] of page.fields.entries()) applyThreeReaderComparison(field,byIndex.get(index),documentId,page.number,index,modelReaderName);
+      for(const [index,field] of page.fields.entries()) applyThreeReaderComparison(field,byIndex.get(index),documentId,page.number,index,modelReaderName,{twoReaders});
     }else{
       page.fields=page.fields.filter(f=>!(f.status==='uncertain'&&['Modifiers','ID qualifier','Emergency indicator','EPSDT / family plan'].includes(f.label)));
     }

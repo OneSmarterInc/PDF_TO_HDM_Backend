@@ -40,37 +40,38 @@ test('keys are verified before encrypted storage, isolated by user and provider,
  assert.equal(saved.encrypted_key.includes('test-key'),false);
  assert.equal((await options.readerFor('one')).readerName,'API model (gpt-4.1-mini)');
  rows.set('two',{...saved});
- assert.equal(await options.readerFor('two'),local);
+ await assert.rejects(options.readerFor('two'),{code:'ocr_provider_required'});
  rows.set('one',{...saved,provider:'claude'});
- assert.equal(await options.readerFor('one'),local);
+ await assert.rejects(options.readerFor('one'),{code:'ocr_provider_required'});
  rows.set('one',saved);
  accepted=false;
  await assert.rejects(options.update('one',{enabled:true,apiKey:'bad',provider:'gemini'}),{code:'invalid_key'});
  assert.equal(rows.get('one'),saved);
  await options.update('one',{enabled:false});
- assert.equal(await options.readerFor('one'),local);
+ assert.equal(await options.readerFor('one'),null);
  assert.equal((await options.get('one')).hasKey,true);
  await options.remove('one');
  assert.equal((await options.get('one')).hasKey,false);
 });
 
-test('production uses its configured default API or requires a usable per-user provider',async()=>{
+test('disabled API uses two OCR readers even with a server default, while invalid enabled keys fail',async()=>{
  let row;
  const pool={query:async()=>({rows:row?[row]:[]})};
  const env={OCR_USER_API_KEY_SECRET:'aa'.repeat(32)};
- assert.throws(()=>createReaderPreferences(pool,{}, {},{required:true}),/requires a default API provider/);
+ assert.equal((await createReaderPreferences(pool,{}, {},{required:true}).get('owner')).canProcess,true);
  assert.throws(()=>defaultProviderReader({OCR_AI_PROVIDER:'gemini'},{}),/OCR_AI_API_KEY/);
  const claude=defaultProviderReader({OCR_AI_PROVIDER:'claude',OCR_AI_API_KEY:'synthetic-key'},{});
  const configured=createReaderPreferences(pool,env,{}, {required:true,defaultReader:claude});
  const personal=createReaderPreferences(pool,env,{}, {required:true});
  assert.equal((await configured.get('owner')).canProcess,true);
- assert.equal(await configured.readerFor('owner'),claude);
- assert.equal((await personal.get('owner')).canProcess,false);
+ assert.equal(await configured.readerFor('owner'),null);
+ assert.equal((await personal.get('owner')).canProcess,true);
  row={enabled:true,provider:'gemini',encrypted_key:Buffer.alloc(32)};
  assert.equal((await configured.get('owner')).canProcess,false);
- assert.equal(await configured.readerFor('owner'),null);
+ assert.equal((await configured.get('owner')).enabled,true);
+ await assert.rejects(configured.readerFor('owner'),{code:'ocr_provider_required'});
  row.enabled=false;
- assert.equal(await configured.readerFor('owner'),claude);
+ assert.equal(await configured.readerFor('owner'),null);
 });
 
 for (const id of ['openai','claude','gemini']) test(id+' crop responses preserve validated field values',async()=>{

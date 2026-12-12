@@ -87,9 +87,8 @@ def ensure_queue_space(owner_id):
         raise ApiError(429, 'Your pending uploads are at capacity. Try again as your PDFs finish.')
 
 def require_ocr_provider(actor):
-    default_configured = os.getenv('OCR_AI_PROVIDER', '').strip() and os.getenv('OCR_AI_API_KEY', '').strip()
-    if settings.PRODUCTION and not default_configured and not worker.call(f"/ocr-preferences/{actor['id']}").get('canProcess'):
-        raise ApiError(409, 'Connect an OCR API key or ask your administrator to configure a provider.')
+    if settings.PRODUCTION and not worker.call(f"/ocr-preferences/{actor['id']}").get('canProcess'):
+        raise ApiError(409, 'Reconnect your OCR API key or turn off API processing to use Tesseract and RapidOCR.')
 
 def documents(request,actor,suffix=''):
     if not suffix and request.method=='GET':

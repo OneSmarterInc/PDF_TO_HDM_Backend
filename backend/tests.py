@@ -227,7 +227,7 @@ class DocumentContracts(SimpleTestCase):
             self.assertEqual(error.exception.status,400);query.assert_not_called()
 
     @override_settings(PRODUCTION=True)
-    def test_production_upload_without_a_provider_never_queues(self):
+    def test_production_upload_with_an_unusable_enabled_provider_never_queues(self):
         owner_id = uuid.uuid4()
         request = self.factory.post('/api/documents', b'%PDF-1.7', content_type='application/pdf')
         with patch.dict(documents.os.environ, {'OCR_AI_PROVIDER': '', 'OCR_AI_API_KEY': ''}), \
@@ -238,6 +238,12 @@ class DocumentContracts(SimpleTestCase):
         self.assertEqual(error.exception.status, 409)
         preferences.assert_called_once_with(f'/ocr-preferences/{owner_id}')
         query.assert_not_called()
+
+    @override_settings(PRODUCTION=True)
+    def test_production_allows_two_reader_mode_without_api_key(self):
+        actor = {'id': uuid.uuid4()}
+        with patch.object(documents.worker, 'call', return_value={'canProcess': True, 'enabled': False}):
+            documents.require_ocr_provider(actor)
 
     def test_poll_requests_compact_live_status_and_gets_full_result_on_completion(self):
         owner = {'id': uuid.uuid4()}

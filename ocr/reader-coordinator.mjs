@@ -122,9 +122,10 @@ export class ReaderCoordinator {
   this.finalizing=true;
   for(const [key,entry] of this.fields){
    const [page,index]=key.split(':').map(Number);
-   for(const reader of ['rapidocr','tesseract','ai'])if(!entry[reader])this.field(reader,{page,index},{state:'unavailable',error:'missing_reading'});
+   for(const reader of ['rapidocr','tesseract','ai'].filter(reader=>this.diagnostics.readers[reader].status!=='disabled'))if(!entry[reader])this.field(reader,{page,index},{state:'unavailable',error:'missing_reading'});
   }
   for(const [reader,state] of Object.entries(this.diagnostics.readers)){
+   if(state.status==='disabled')continue;
    state.status=state.failedFields||state.failure
     ? state.successfulFields?'partial':state.failure?.status||(state.timeoutCount?'timeout':'unavailable')
     : state.startedAt||state.successfulFields?'completed':'unavailable';

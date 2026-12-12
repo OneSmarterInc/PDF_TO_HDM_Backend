@@ -1,14 +1,13 @@
 import {createCipheriv, createDecipheriv, randomBytes} from 'node:crypto';
 import {providerConfig, providerReader, verifyProviderKey} from './api-providers.mjs';
 
-export function createReaderPreferences(pool, env, readerOptions = {}, {defaultReader = null, required = false} = {}) {
+export function createReaderPreferences(pool, env, readerOptions = {}) {
   const secret = env.OCR_USER_API_KEY_SECRET?.trim();
   if (secret && !/^[0-9a-f]{64}$/i.test(secret)) {
     throw Error('User OCR API keys require a 32-byte hex OCR_USER_API_KEY_SECRET.');
   }
   const encryptionKey = secret ? Buffer.from(secret, 'hex') : null;
   const available = Boolean(encryptionKey);
-  if (required && !defaultReader && !available) throw Error('Production OCR requires a default API provider or secure user API keys.');
   const pending = new Set();
   function associatedData(userId, provider) {
     return Buffer.from(JSON.stringify([userId, provider.id, provider.endpoint.href, provider.model]));
@@ -37,9 +36,9 @@ export function createReaderPreferences(pool, env, readerOptions = {}, {defaultR
   }
   function publicSettings(userId,row) {
     const usable = Boolean(decrypt(userId,row));
-    return {available,provider:row?.provider||null,hasKey:Boolean(row),needsReplacement:Boolean(row&&!usable),enabled:Boolean(row?.enabled&&usable),
-      canProcess:!required || (row?.enabled ? usable : Boolean(defaultReader)),
-      defaultReader:defaultReader?.readerName||null, required};
+    return {available,provider:row?.provider||null,hasKey:Boolean(row),needsReplacement:Boolean(row&&!usable),enabled:Boolean(row?.enabled),
+      canProcess:!row?.enabled || usable,
+      defaultReader:'Tesseract + RapidOCR', required:false, mode:row?.enabled?'three-reader':'two-reader'};
   }
   return {
     async get(userId) {return publicSettings(userId,await lookup(userId));},
@@ -72,9 +71,10 @@ export function createReaderPreferences(pool, env, readerOptions = {}, {defaultR
     async readerFor(userId,limits) {
       const row = await lookup(userId);
       const apiKey = row?.enabled ? decrypt(userId,row) : null;
+      if(row?.enabled&&!apiKey)throw Object.assign(new Error('Reconnect your API key or switch off API processing.'),{code:'ocr_provider_required'});
       return apiKey ? providerReader(providerConfig(row.provider,env),apiKey,
         {...readerOptions,...(limits?{limit:limits[row.provider]}:{})})
-        : required && row?.enabled ? null : (defaultReader?.forDocument?.() ?? defaultReader);
+        : null;
     },
   };
 }

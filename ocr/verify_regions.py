@@ -113,6 +113,9 @@ for job in jobs:
 
     original_gray=gray.copy()
     crop_file=f"zoom-{number}-{job['index']}.png"
+    if job.get('localSequence'):
+        print('LOCAL_CROP:'+json.dumps({'page':number,'index':job['index']}),flush=True)
+
     if job.get('ovis'):
         model_started=clock()
         model_file='ovis-'+crop_file
