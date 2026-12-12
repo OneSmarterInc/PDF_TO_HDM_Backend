@@ -22,12 +22,6 @@ export function readRegion(tokens,box,w,h){
 }
 export function normalizeReading(label,raw){
   let s=clean(raw);if(!s)return '';
-  // Discard only boundary punctuation, never OCR letters or digits. Keep the
-  // raw reader text for review; identifiers and amounts still need exact votes.
-  if(/^(?:CPT \/ HCPCS|ZIP code|Days \/ units|Insured ID|Patient control number|Patient reason for visit diagnosis|Diagnosis [A-L0-9])$/.test(label))
-    s=s.replace(/^[[\]"'“”‘’]+|[[\]"'“”‘’]+$/g,'').trim();
-  if(/name/i.test(label))s=s.replace(/(?:\s+\.+|\.{2,})$/,'').trim();
-  if(label==='Signing provider')s=s.replace(/^apply to this bill? and are made a part thereof[.)\s]+/i,'');
   if (payerIndicator.test(label)) return /^[YN]$/i.test(s) ? s.toUpperCase() : '';
   if(label==='Service description')s=s.replace(/-{2,}/g,'-');
   if(label==='Service dates as printed')s=s.replace(/[.,;:]+$/,'');
@@ -67,7 +61,7 @@ export function normalizeReading(label,raw){
   if(/CPT \/ HCPCS/.test(label)){s=s.replace(/[.,;:]$/,'');return /^(?:\d{5}|[A-Z]\d{4}|\d{4}[A-Z])$/.test(s)?s:'';}
   if(label==='Revenue code'){s=s.replace(/[.,;:]$/,'');return /^\d{4}$/.test(s)?s:'';}
   if(/Place of service/.test(label))return /^\d{2}$/.test(s)?s:'';
-  if(/Days \/ units/.test(label)){s=s.replace(/[\]}|]+$/,'').replace(/\.$/,'');return /^\d{1,4}(?:\.\d+)?$/.test(s)?s:'';}
+  if(/Days \/ units/.test(label)){s=s.replace(/[\]}|]+$/,'');return /^\d{1,4}(?:\.\d+)?$/.test(s)?s:'';}
   if(/Diagnosis pointer/.test(label))return /^[A-L1-4]{1,4}$/.test(s)?s:'';
   if(/Modifiers/.test(label))return /^(?:[A-Z0-9]{2})(?:\s+[A-Z0-9]{2}){0,3}$/.test(s)?s:'';
   if(/ID qualifier/.test(label))return /^(?:0B|1G|G2|LU|ZZ)$/.test(s)?s:'';
@@ -128,15 +122,6 @@ export function canSkipFieldCloseup(field) {
     Number.isFinite(reading.confidence) && reading.confidence >= 90 &&
     normalizeReading(field.label, reading.text) === field.value);
 }
-export function normalizeFieldReading(field,raw){
-  if(field.sourceFormat==='procedure-modifier'){
-    const text=clean(raw).replace(/^[[\]]+|[[\].]+$/g,'').trim();
-    const match=/^(\d{5})\s*([A-Z]{2})$/.exec(text);
-    if(!match)return '';
-    return field.label==='CPT / HCPCS'?match[1]:field.label==='Modifiers'?match[2]:'';
-  }
-  return normalizeReading(field.label,raw);
-}
 export function applyThreeReaderComparison(field, reading, documentId, page, index, modelReaderName, {twoReaders=false}={}){
   const model=reading?.ovis;
   const readerNames=twoReaders?'RapidOCR and Tesseract':`RapidOCR, Tesseract and ${modelReaderName}`;
@@ -149,14 +134,11 @@ export function applyThreeReaderComparison(field, reading, documentId, page, ind
     state:state??(typeof text==='string'?'read':'unavailable'),durationMs:durationMs??null,
     error:error??(typeof text!=='string'&&!state?'missing_reading':null)}));
   const compareValue=value=>{
-    // A comma separates name components/credentials but does not change their
-    // order. Preserve the chosen spelling; do not conflate letters or digits.
-    if(/name|^Signing provider$/.test(field.label))return value.toUpperCase().replace(/,/g,' ').replace(/\s+/g,' ').trim();
     const match=/^(\d\d\/\d\d\/)(\d\d)$/.exec(value);
     return match&&/^(?:Service date|Payment date|Creation date|Illness date|Signature date)/.test(field.label)
       ? match[1]+'20'+match[2] : value.toUpperCase();
   };
-  const normalize=text=>normalizeFieldReading(field,text);
+  const normalize=text=>normalizeReading(field.label,text);
   const values=sources.map(source=>normalize(source.text));
   // Use an existing close-up attempt when a library's selected crop was blank
   // or invalid and both other readers agree. A valid competing value still requires review.
@@ -173,24 +155,10 @@ export function applyThreeReaderComparison(field, reading, documentId, page, ind
       }
     }
   }
-  // Reuse an already captured original/cleaned crop, rather than making
-  // another OCR call. A conflicting valid attempt always blocks recovery.
-  if(twoReaders&&sources.every(source=>source.state==='read')){
-    const missing=values[0]?1:0,target=values[1-missing];
-    if(!values[missing]&&target){
-      const attempts=sources.map(source=>(source.attempts||[]).map(attempt=>({attempt,value:normalize(attempt.text)})).filter(entry=>entry.value));
-      const matching=attempts[missing].find(entry=>entry.attempt.confidence>=90&&compareValue(entry.value)===compareValue(target));
-      if(matching&&!attempts.flat().some(entry=>compareValue(entry.value)!==compareValue(target))){
-        sources[missing]={...sources[missing],text:matching.attempt.text,primaryText:sources[missing].text,recoveredFromCropAttempt:true};
-        values[missing]=matching.value;
-      }
-    }
-  }
   const comparable=values.map(compareValue);
   const unavailable=sources.some(source=>source.state!=='read');
   const invalid=sources.some((source,index)=>source.text.trim()&&!values[index]);
-  const blankUnproven=field.sourceFormat==='qualifier-entry'&&values.every(value=>!value)&&reading.blankEvidence!==true;
-  const agreed=!unavailable&&!invalid&&!blankUnproven&&comparable.every(value=>value===comparable[0]);
+  const agreed=!unavailable&&!invalid&&comparable.every(value=>value===comparable[0]);
   field.ocrComparison={documentId:documentId??null,page,fieldId:page+':'+index,fieldName:field.label,
     bbox:field.bbox,readings:sources.map((source,index)=>({...source,normalizedValue:values[index],comparisonValue:comparable[index]})),
     complete:!unavailable&&!invalid,agreed,needsReview:!agreed};
@@ -202,7 +170,7 @@ export function applyThreeReaderComparison(field, reading, documentId, page, ind
     :model?.error==='http_503'?'The OCR API was temporarily unavailable for this field'
       :'A reader could not provide a reading';
   field.reason=agreed?`${readerNames} agree`:unavailable
-    ? unavailableReason : blankUnproven ? 'The optional entry area could not be confirmed blank' : invalid
+    ? unavailableReason : invalid
       ? 'A reading could not be validated for this field' : `${readerNames} readings disagree`;
 }
 
@@ -349,7 +317,7 @@ export function extractAccurate(neural,tesseract,page,selectReading=chooseReadin
       for(const [label,x0,x1] of specs){const f=extract(group,label,[x0,lo,x1,hi]);
         if(f&&label==='CPT / HCPCS'){
           const match=clean(f.rawValue).match(/^(\d{5})([A-Z]{2})$/);
-          if(match){f.value=match[1];f.sourceFormat='procedure-modifier';f.status='format-checked';f.reason='Procedure and modifier separated from printed cell';fields.push({...f,label:'Modifiers',value:match[2]});}
+          if(match){f.value=match[1];f.status='format-checked';f.reason='Procedure and modifier separated from printed cell';fields.push({...f,label:'Modifiers',value:match[2]});}
         }
       }
       const revenue=readRegion(neural,[.02,lo,.07,hi],page.width,page.height).text;
@@ -380,23 +348,13 @@ export function extractAccurate(neural,tesseract,page,selectReading=chooseReadin
   }
   for(const [group,label,box] of regions)extract(group,label,box);
   if(page.type==='Professional claim'){
-    const columns=[[.03,.13],[.13,.235],[.24,.272],[.274,.31],[.32,.396],[.397,.544],[.546,.604],[.632,.71],[.727,.758],[.76,.786],[.788,.813],[.815,.957]];
+    const columns=[[.03,.13],[.13,.235],[.24,.272],[.274,.31],[.32,.396],[.397,.544],[.546,.604],[.632,.71],[.727,.758],[.76,.786],[.788,.813],[.82,.957]];
     const names=['Service date from','Service date to','Place of service','Emergency indicator','CPT / HCPCS','Modifiers','Diagnosis pointer','Charge','Days / units','EPSDT / family plan','ID qualifier','Rendering provider ID'];
     for(let i=0;i<6;i++){
       const top=.670+i*.031;
       const probe=readRegion(neural,transform([.32,top,.396,top+.019]),page.width,page.height);
       if(!normalizeReading('CPT / HCPCS',probe.text))continue;
-      const values=columns.map(([x0,x1],c)=>{
-        const field=extract(`Service ${i+1}`,names[c],[x0,top,x1,top+.019]);
-        if(field&&names[c]==='ID qualifier'){
-          // The qualifier is in the upper part of 24I. The lower part contains
-          // the preprinted NPI label, not a second qualifier value.
-          const box=transform([x0,top-.006,x1,top+.007]);
-          field.bbox={x0:box[0]*page.width,y0:box[1]*page.height,x1:box[2]*page.width,y1:box[3]*page.height};
-          field.sourceFormat='qualifier-entry';
-        }
-        return field?.value||'';
-      });
+      const values=columns.map(([x0,x1],c)=>extract(`Service ${i+1}`,names[c],[x0,top,x1,top+.019])?.value||'');
       serviceLines.push({line:i+1,values});
     }
   }
@@ -462,9 +420,9 @@ export function applyCheckboxes(pages,results){
   for(const result of results){
     const page=pages.find(p=>p.number===result.page);if(!page)continue;
     const selected=result.options.filter(o=>o.state==='selected');
-    const uncertain=!result.options.length||result.options.some(o=>!['selected','unselected'].includes(o.state))||selected.length>1;
+    const uncertain=result.options.some(o=>o.state==='uncertain')||selected.length>1;
     const boxes=result.options.map(o=>o.bbox);
-    const field={group:'Checkbox selections',label:result.label,value:uncertain?'':selected.length?selected[0].label:'None selected',status:uncertain?'uncertain':'checkbox-read',reason:uncertain?'Checkbox marks need review':selected.length?'Cross detected inside the selected box':'All boxes are blank',kind:'checkbox',options:result.options,alternatives:[],rawValue:result.options.map(o=>o.label+': '+o.state).join('; '),bbox:boxes.length?{x0:Math.min(...boxes.map(b=>b.x0)),y0:Math.min(...boxes.map(b=>b.y0)),x1:Math.max(...boxes.map(b=>b.x1)),y1:Math.max(...boxes.map(b=>b.y1))}:null};
+    const field={group:'Checkbox selections',label:result.label,value:uncertain?'':selected.length?selected[0].label:'None selected',status:uncertain?'uncertain':'checkbox-read',reason:uncertain?'Checkbox marks need review':selected.length?'Cross detected inside the selected box':'All boxes are blank',kind:'checkbox',options:result.options,alternatives:[],rawValue:result.options.map(o=>o.label+': '+o.state).join('; '),bbox:{x0:Math.min(...boxes.map(b=>b.x0)),y0:Math.min(...boxes.map(b=>b.y0)),x1:Math.max(...boxes.map(b=>b.x1)),y1:Math.max(...boxes.map(b=>b.y1))}};
     page.fields.push(field);
   }
 }

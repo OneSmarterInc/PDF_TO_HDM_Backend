@@ -51,7 +51,7 @@ import {createGeminiPacing} from './gemini-pacing.mjs';
 import {createReaderPreferences} from './reader-preferences.mjs';
 import {traceStage,processingFailure} from './failure-diagnostics.mjs';
 import {initialPageEngines,trackPageEngine} from './engine-progress.mjs';
-import {RapidScheduler} from './rapid-scheduler.mjs';
+import {PythonOcrPool} from './python-pool.mjs';
 import {ReaderCoordinator,parallelThreeReaderEnabled,selectPipelineMode,checkpointKey,providerLimits} from './reader-coordinator.mjs';
 
 
@@ -100,7 +100,7 @@ const pageRequestQueueSlot = process.env.OCR_PAGE_FIRST !== '0';
 const apiLimit = createInferenceLimiter(apiParallelism, (concurrency - 1) * apiParallelism + (pageRequestQueueSlot?concurrency:0), apiMinInterval);
 const perProviderLimits=providerLimits(process.env,apiLimit,concurrency,apiParallelism);
 const readerPreferences = createReaderPreferences(pool, process.env, {limit:apiLimit,geminiPacing});
-const fieldProcesses = Number(process.env.OCR_FIELD_PROCESSES ?? 1);
+const fieldProcesses = Number(process.env.OCR_FIELD_PROCESSES ?? (concurrency > 1 ? 1 : 2));
 if (![1, 2].includes(fieldProcesses)) throw Error('OCR_FIELD_PROCESSES must be 1 or 2');
 const tuningThreads = process.env.OCR_NEURAL_THREADS !== undefined || concurrency > 1;
 const neuralThreads = Number(process.env.OCR_NEURAL_THREADS ??
@@ -127,14 +127,12 @@ if (qaThreadProfile) {
 }
 const slots = Array.from({length: concurrency}, () => ({worker: null, running: null}));
 const persistentPython = process.env.OCR_PERSISTENT_WORKERS !== '0';
-const rapidMaxProcesses=Number(process.env.OCR_RAPID_MAX_PROCESSES??1);
-const rapidScheduler=new RapidScheduler({python,script:path.join(ocrDir,'persistent_worker.py'),env:pythonEnv,
-  limit:rapidMaxProcesses,persistent:persistentPython});
 function runPython(slot,file,args,options) {
   const role=file===path.join(ocrDir,'read_pages.py')?'page':file===path.join(ocrDir,'verify_regions.py')?'crop':null;
-  if(!role)return run(python,[file,...args],{env:pythonEnv,...options});
-  slot.rapidScheduled=true;
-  return rapidScheduler.run(role,args,options);
+  if(!persistentPython||!role)return run(python,[file,...args],{env:pythonEnv,...options});
+  slot.pythonPools??={};
+  slot.pythonPools[role]??=new PythonOcrPool({python,script:path.join(ocrDir,'persistent_worker.py'),env:pythonEnv,size:role==='page'?1:fieldProcesses});
+  return slot.pythonPools[role].run(role,args,options);
 }
 const lastServed = new Map();
 let dispatchOrder = 0;
@@ -1018,8 +1016,8 @@ async function processDocument(slot, job, profile) {
 async function releaseEngine(slot) {
   const worker = slot.worker;
   slot.worker = null;
-  // RapidOCR lanes are shared globally; per-document cancellation is scoped
-  // by its AbortSignal and must not close another document's inference.
+  const pools=Object.values(slot.pythonPools||{});slot.pythonPools=null;
+  await Promise.allSettled(pools.map(pool=>pool.close()));
   if (worker) await worker.terminate().catch(() => {});
 }
 
@@ -1206,7 +1204,6 @@ async function stop() {
   const drained = new Promise(resolve => server.close(resolve));
   for (const slot of slots) slot.controller?.abort(new Error('Server shutting down'));
   await Promise.allSettled([...slots.map(slot => slot.running),manualDrained]);
-  await rapidScheduler.close();
   await Promise.allSettled(slots.map(releaseEngine));
   await drained;
   await fs.rm(runtime, {recursive:true, force:true});

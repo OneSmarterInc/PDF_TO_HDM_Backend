@@ -489,10 +489,6 @@
                 "Value": "2"
               },
               {
-                "Name": "OCR_RAPID_MAX_PROCESSES",
-                "Value": "1"
-              },
-              {
                 "Name": "OCR_FIELD_PROCESSES",
                 "Value": "1"
               },
@@ -506,7 +502,7 @@
               },
               {
                 "Name": "OCR_PERSISTENT_WORKERS",
-                "Value": "0"
+                "Value": "1"
               },
               {
                 "Name": "OCR_LIMIT_OPENCV_THREADS",
