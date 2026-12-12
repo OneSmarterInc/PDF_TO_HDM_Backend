@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {locatePriorityFields,mergeLocatedPage,tesseractLayoutTokens,completedFieldReady} from '../ocr/early-fields.mjs';
+import {locatePriorityFields,mergeLocatedPage,tesseractLayoutTokens,completedFieldReady,embeddedCoverageLayout} from '../ocr/early-fields.mjs';
 import {visiblePages} from '../ocr/progressive-results.mjs';
 import {ReaderCoordinator} from '../ocr/reader-coordinator.mjs';
 import {publicProgress} from '../ocr/document-store.mjs';
@@ -8,6 +8,18 @@ import {publicProgress} from '../ocr/document-store.mjs';
 const page={number:1,width:720,height:864,embeddedText:'HEALTH INSURANCE CLAIM FORM 08/05'};
 const token=(text,x,y)=>({text,confidence:99,bbox:{x0:x,y0:y,x1:x+100,y1:y+5}});
 const anchors=[token('2. PATIENT NAME',60,159),token('4. INSURED NAME',410,159),token('25. FEDERAL TAX',60,709)];
+
+test('searchable form coverage only supplies geometry; scanned, rotated and unanchored pages retain page OCR',()=>{
+ const searchable={...page,layoutTokens:anchors,layoutValueTokens:[token('DENVER',60,216)]};
+ const layout=embeddedCoverageLayout(searchable);
+ assert.ok(layout);
+ assert.ok(visiblePages({status:'processing',fieldSequence:true,pages:[layout.mapped]})[0].fields.every(f=>f.verificationPending&&f.value===''));
+ assert.equal(embeddedCoverageLayout({...searchable,rotationDegrees:1}),null);
+ assert.equal(embeddedCoverageLayout({...searchable,layoutValueTokens:[]}),null);
+ assert.equal(embeddedCoverageLayout({...searchable,layoutTokens:[]}),null);
+ assert.equal(embeddedCoverageLayout({...searchable,embeddedText:''}),null);
+ assert.equal(embeddedCoverageLayout({...searchable,embeddedText:'HEALTH INSURANCE CLAIM FORM 02/12'}),null);
+});
 
 test('a settled page-provider failure is visible for review and survives coverage mapping',()=>{
  const field={group:'Patient',label:'Patient name',value:'',earlyLocated:true,

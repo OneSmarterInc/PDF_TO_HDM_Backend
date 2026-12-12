@@ -3,7 +3,7 @@ import {createDocumentStore,publicDocument,publicProgress} from './document-stor
 import {tesseractPreview} from './progressive-results.mjs';
 import {fieldSequenceEnabled,orderFieldTargets,fieldCompletionGate} from './field-sequence.mjs';
 import {applyThreeReaderComparison} from './accuracy.mjs';
-import {locatePriorityFields,tesseractLayoutTokens,mergeLocatedPage,completedFieldReady} from './early-fields.mjs';
+import {locatePriorityFields,tesseractLayoutTokens,mergeLocatedPage,completedFieldReady,embeddedCoverageLayout,rapidSingleLineField} from './early-fields.mjs';
 import {OrderedFieldWindow} from './ordered-fields.mjs';
 
 
@@ -125,7 +125,7 @@ if (qaThreadProfile) {
   else delete pythonEnv.OCR_NEURAL_THREADS;
 }
 const slots = Array.from({length: concurrency}, () => ({worker: null, running: null}));
-const persistentPython = process.env.OCR_PERSISTENT_WORKERS === '1';
+const persistentPython = process.env.OCR_PERSISTENT_WORKERS !== '0';
 function runPython(slot,file,args,options) {
   const role=file===path.join(ocrDir,'read_pages.py')?'page':file===path.join(ocrDir,'verify_regions.py')?'crop':null;
   if(!persistentPython||!role)return run(python,[file,...args],{env:pythonEnv,...options});
@@ -259,17 +259,19 @@ async function processDocument(slot, job, profile) {
       failureStage='render';
 
       step = now();
+      const renderStarted=performance.now();
       const rendered = await runJob(python, [path.join(ocrDir,'render_pdf.py'),path.join(job.dir,'input.pdf'),job.dir], {timeout:renderTimeoutMs,windowsHide:true,maxBuffer:1024*1024});
 
       record(profile, 'renderProcessMs', step);
-      job.timings.pdfRenderMs=Math.round(now()-step);
+      job.timings.pdfRenderMs=Math.round(performance.now()-renderStarted);
       if (profile) profile.previewScratchReadyAtMs = Date.now();
       childTimings(profile, rendered.stdout);
       const pages = JSON.parse(await fs.readFile(path.join(job.dir,'pages.json'),'utf8'));
       job.message='Saving page previews…';
       step=now();
+      const previewStarted=performance.now();
       await store.publishPreviews(job,pages);
-      job.timings.previewPublishMs=Math.round(now()-step);
+      job.timings.previewPublishMs=Math.round(performance.now()-previewStarted);
       record(profile,'previewPublishMs',step);
       job.previewPages=[];job.previewRevision=0;
 
@@ -306,13 +308,19 @@ async function processDocument(slot, job, profile) {
       // Instruction pages already display the embedded text and have no claim
       // fields. Tesseract still supplies their existing OCR diagnostics.
       if(coordinator)coordinator.diagnostics.phase='readers';
-      const neuralPages = pages.filter(page => !isClaimInstructionPage(page.embeddedText));
+      const embeddedCoverage=new Map();
+      if(fieldSequence&&twoReaders)for(const page of pages){
+        const layout=embeddedCoverageLayout(page);
+        if(layout)embeddedCoverage.set(page.number,layout);
+      }
+      job.coverageLayoutPages=[...embeddedCoverage.keys()];
+      const neuralPages = pages.filter(page => !embeddedCoverage.has(page.number)&&!isClaimInstructionPage(page.embeddedText));
       const ocrStarted = now();
       const neuralStarted = now();
       const neuralReady = new Map(pages.map(page => [page.number,Promise.withResolvers()]));
       const tessReady = new Map(pages.map(page => [page.number,Promise.withResolvers()]));
       for (const gate of [...neuralReady.values(),...tessReady.values()]) void gate.promise.catch(()=>{});
-      for (const page of pages) if(isClaimInstructionPage(page.embeddedText)) neuralReady.get(page.number).resolve();
+      for (const page of pages) if(embeddedCoverage.has(page.number)||isClaimInstructionPage(page.embeddedText)) neuralReady.get(page.number).resolve();
       let neuralTask = trackPageEngine(job.pageEngines,'rapidocr',()=>{
         const operation=runPython(slot,path.join(ocrDir,'read_pages.py'),[job.dir,...neuralPages.map(page=>String(page.number))],{
           signal,timeout:pageOcrTimeoutMs(neuralPages.length),windowsHide:true,maxBuffer:1024*1024,
@@ -458,7 +466,7 @@ async function processDocument(slot, job, profile) {
       for(const {page,locate} of passes){
         let early=locatedPages.get(page.number);
         if(locate&&!isClaimInstructionPage(page.embeddedText)){
-          early=locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true,allFields:true});
+          early=embeddedCoverage.get(page.number)?.mapped||locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true,allFields:true});
           if(!early){
             const candidates=[
               neuralReady.get(page.number).promise.then(async()=>{
@@ -475,7 +483,7 @@ async function processDocument(slot, job, profile) {
             // Dedicated crop worker avoids queuing behind full-page Tesseract.
             fieldWorker??=await createWorker('eng',1,{cachePath:path.join(root,'models'),cacheMethod:'readOnly',langPath:path.join(root,'models'),gzip:false});
             job.pages.push(early);job.previewRevision++;
-            const fields=early.fields.map((f,index)=>({page:page.number,index,label:f.label,bbox:f.bbox,...(twoReaders?{localSequence:true}:{ovis:'single'}),parallelReaders:true,waitForComparison:true}));
+            const fields=early.fields.map((f,index)=>({page:page.number,index,label:f.label,bbox:f.bbox,rapidSingleLine:rapidSingleLineField(early,f),...(twoReaders?{localSequence:true}:{ovis:'single'}),parallelReaders:true,waitForComparison:true}));
             pending.push(...fields);coordinator?.register(fields);job.verifyTotal=pending.length;
             job.processingPhase='verifying';
             const finished=Promise.withResolvers();earlyBatches.set(page.number,finished);
@@ -496,7 +504,7 @@ async function processDocument(slot, job, profile) {
         let neural;
         if(coordinator){
           try{
-            neural=isClaimInstructionPage(page.embeddedText)?[]:JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
+            neural=embeddedCoverage.get(page.number)?.tokens||(isClaimInstructionPage(page.embeddedText)?[]:JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8')));
             if(!Array.isArray(neural)||neural.some(t=>typeof t.text!=='string'||!t.bbox||!Number.isFinite(t.confidence)||!['x0','x1','y0','y1'].every(k=>Number.isFinite(t.bbox[k]))))throw Error('Invalid neural page output');
           }catch(error){coordinator.fail('rapidocr',error);neural=[];unmappedFailure=true;}
           if(!data){data={text:neural.map(token=>token.text).join('\n'),blocks:[],confidence:0};}
@@ -514,6 +522,7 @@ async function processDocument(slot, job, profile) {
         step = now();
         const beforeReconciliation = profile?.pageReconciliationMs ?? 0;
         Object.assign(organized,extractAccurate(neural,data,organized,selectReading));
+        if(embeddedCoverage.has(page.number))organized.layoutSource='pdf-text';
         if (profile) {
           profile.fieldExtractionMs = (profile.fieldExtractionMs ?? 0) +
             now() - step - (profile.pageReconciliationMs - beforeReconciliation);
@@ -526,7 +535,7 @@ async function processDocument(slot, job, profile) {
         job.completed = page.number;
         let fields=organized.fields.flatMap((field,index)=>
           field.backgroundVerification==='complete' ? [] :
-          [{page:page.number,index,label:field.label,bbox:field.bbox,...(readWithModel?{ovis:modelMode}:{}),...(coordinator?{parallelReaders:true}:{}),...(fieldSequence&&!readWithModel?{localSequence:true}:{})}]);
+          [{page:page.number,index,label:field.label,bbox:field.bbox,rapidSingleLine:rapidSingleLineField(organized,field),...(readWithModel?{ovis:modelMode}:{}),...(coordinator?{parallelReaders:true}:{}),...(fieldSequence&&!readWithModel?{localSequence:true}:{})}]);
         if(fieldSequence)fields=orderFieldTargets(fields,organized).map(field=>({...field,...(twoReaders?{localSequence:true}:{ovis:'single'}),waitForComparison:true}));
         const retries=fields.filter(f=>organized.fields[f.index].recheckEarlyField);
         coordinator?.retryFields(retries);

@@ -1,5 +1,6 @@
 import {organize,getLines} from './extract.mjs';
 import {extractAccurate} from './accuracy.mjs';
+import {formVersion} from '../excel/data.mjs';
 
 // Layout evidence is not a reader vote. Only anchored professional forms can
 // enter this path; unknown/scanned layouts fall back to the page readers.
@@ -28,6 +29,22 @@ export function tesseractLayoutTokens(data){
   return getLines(data?.blocks).flatMap(line=>[
     ...(/^(?:2PATIENT|4INSURED|25FEDERAL)/.test((line.text||'').toUpperCase().replace(/[^A-Z0-9]/g,''))
       ?[{text:line.text,confidence:line.confidence||0,bbox:line.bbox}]:[]),...(line.words||[])]);
+}
+
+// Reliable searchable form geometry can locate fields without another whole-
+// page neural reading. These tokens are layout hints, never a RapidOCR vote:
+// every resulting text field must still pass the independent crop readers.
+export function embeddedCoverageLayout(page){
+  if(page.rotationDegrees || !page.embeddedText?.trim() || !page.layoutValueTokens?.length)return null;
+  const mapped=locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true,allFields:true});
+  // The legacy coverage mapper probes both PDF geometry and Tesseract for
+  // populated service rows. Other form mappers still require page neural OCR.
+  if(!mapped||formVersion(mapped)!=='08/05')return null;
+  return {mapped,tokens:[...page.layoutTokens,...page.layoutValueTokens]};
+}
+
+export function rapidSingleLineField(page,field){
+  return page.type==='Professional claim'&&field.group==='Patient'&&field.label==='Address';
 }
 
 // A cached page-provider failure will not improve through another crop pass.

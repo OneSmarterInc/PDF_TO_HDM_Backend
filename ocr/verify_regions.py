@@ -16,6 +16,7 @@ from PIL import Image
 
 from engine_cache import get_engine
 from crop_evidence import optional_cell_blank
+from crop_layout import single_line_crop
 from field_sequence import wait_for_comparison
 if detail:
     from rapid_profile import attach
@@ -26,10 +27,10 @@ folder=pathlib.Path(sys.argv[1]); jobs=json.loads(pathlib.Path(sys.argv[2]).read
 if os.getenv('OCR_LIMIT_OPENCV_THREADS', '1') == '1':
     cv2.setNumThreads(1)
 neural_threads = os.getenv('OCR_NEURAL_THREADS')
-clock = time.perf_counter if os.getenv('OCR_PROFILE') == '1' else lambda: 0
+clock = time.perf_counter
 started = clock()
 engine, reused=get_engine('crop', intra_op_num_threads=min(2,int(neural_threads or '2')),
-                inter_op_num_threads=1 if neural_threads else 2)
+                inter_op_num_threads=1)
 timings = dict(rapidCropInitMs=(clock()-started)*1000, cropRasterMs=0, cropPrepareMs=0,
                rapidCropInferenceMs=0, rapidCropCalls=0, cropEncodeAndWriteMs=0, ovisImagePrepareMs=0)
 timings['rapidCropReuseCalls'] = int(reused)
@@ -207,24 +208,36 @@ for job in jobs:
         if previous_variant is not None and np.array_equal(previous_variant,variant):
             # These are variants of ONE reader, not independent reader votes.
             # Keep both evidence entries without repeating identical inference.
-            variants.append({**variants[-1],**({'durationMs':0} if job.get('ovis') else {})})
+            variants.append({**variants[-1],'durationMs':0})
             timings['rapidCropIdenticalVariantReuseCalls']=timings.get('rapidCropIdenticalVariantReuseCalls',0)+1
             continue
 
-        padded=cv2.copyMakeBorder(variant,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
+        line=single_line_crop(variant) if job.get('rapidSingleLine') and not single else None
+        rapid_single=single or line is not None
+        padded=cv2.copyMakeBorder(line if line is not None else variant,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
 
         variant_started=time.perf_counter()
         started = clock()
-        result,_=engine(padded,use_det=not single,use_cls=False)
+        result,_=engine(padded,use_det=not rapid_single,use_cls=False)
+        if line is not None:
+            timings['rapidSingleLineCalls']=timings.get('rapidSingleLineCalls',0)+1
+            # An uncertain line recognition must retain the original detector
+            # path, not silently reduce evidence to obtain a faster result.
+            if not result or any(not r[0].strip() or float(r[1]) < .90 for r in result):
+                padded=cv2.copyMakeBorder(variant,20,20,20,20,cv2.BORDER_CONSTANT,value=255)
+                result,_=engine(padded,use_det=True,use_cls=False)
+                rapid_single=False
+                timings['rapidSingleLineFallbackCalls']=timings.get('rapidSingleLineFallbackCalls',0)+1
+                timings['rapidCropCalls'] += 1
         timings['rapidCropInferenceMs'] += (clock()-started)*1000
         timings['rapidCropCalls'] += 1
 
-        readings=[(r[0],r[1]) if single else (r[1],r[2]) for r in result or []]
+        readings=[(r[0],r[1]) if rapid_single else (r[1],r[2]) for r in result or []]
 
         variants.append({'text':unicodedata.normalize('NFKC',' '.join(r[0] for r in readings)),
 
                          'confidence':min([float(r[1])*100 for r in readings],default=0),
-                         **({'durationMs':(time.perf_counter()-variant_started)*1000} if job.get('ovis') else {})})
+                         'durationMs':(time.perf_counter()-variant_started)*1000})
         previous_variant=variant
 
     reading = tess_crop if job.get('parallelReaders') else prepare_tesseract_crop()
