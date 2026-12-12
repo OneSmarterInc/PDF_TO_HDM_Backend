@@ -8,6 +8,8 @@ def manual_ai(request, actor, suffix):
     match = re.fullmatch(r'checks/([a-f0-9-]{36})', suffix)
     if suffix == 'options' and request.method == 'GET':
         return JsonResponse(worker.call('/manual-ai/'+owner+'/options'))
+    if suffix == 'connections' and request.method == 'DELETE':
+        return JsonResponse(worker.call('/manual-ai/'+owner+'/connections','DELETE',allowed_errors=(409,)))
     if suffix == 'connections' and request.method == 'POST':
         data = read_json(request, 4096)
         if set(data) != {'provider','apiKey'}:
@@ -15,7 +17,7 @@ def manual_ai(request, actor, suffix):
         return JsonResponse(worker.call('/manual-ai/'+owner+'/connections','POST',data,timeout=20,allowed_errors=(400,409)))
     if suffix == 'checks' and request.method == 'POST':
         data = read_json(request, 4096)
-        if set(data) - {'documentId','page','field','method','connection'}:
+        if set(data) - {'documentId','page','field','method','connection','provider'}:
             raise ApiError(400, 'Invalid field check.')
         return JsonResponse(worker.call('/manual-ai/'+owner+'/checks','POST',data,allowed_errors=(400,404,409)),status=202)
     if match and request.method in ('GET','DELETE'):

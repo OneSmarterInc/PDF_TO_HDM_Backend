@@ -86,9 +86,6 @@ def ensure_queue_space(owner_id):
     if counts['owner_count'] >= owner_limit:
         raise ApiError(429, 'Your pending uploads are at capacity. Try again as your PDFs finish.')
 
-def require_ocr_provider(actor):
-    if settings.PRODUCTION and not worker.call(f"/ocr-preferences/{actor['id']}").get('canProcess'):
-        raise ApiError(409, 'Reconnect your OCR API key or turn off API processing to use Tesseract and RapidOCR.')
 
 def documents(request,actor,suffix=''):
     if not suffix and request.method=='GET':
@@ -108,7 +105,6 @@ def documents(request,actor,suffix=''):
         if len(data)>30*1024*1024: raise ApiError(413,'Maximum PDF size is 30 MB.')
         if b'%PDF-' not in data[:1024]: raise ApiError(400,'Choose a valid PDF file.')
         batch_id = parse_batch_id(request.headers['X-Batch-Id']) if 'X-Batch-Id' in request.headers else None
-        require_ocr_provider(actor)
         job_id=str(uuid.uuid4()); name=unquote(request.headers.get('X-File-Name','Document.pdf'))[:200]
         checksum=hashlib.sha256(data).hexdigest()
         job={'id':job_id,'name':name,'sha256':checksum,'status':'queued','message':'Waiting to process…','pages':[],'completed':0,'total':0,'pageProgress':0}
@@ -183,7 +179,6 @@ def documents(request,actor,suffix=''):
     row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']])
     if not row: raise ApiError(404,'Document not found.')
     if asset == 'retry' and request.method == 'POST':
-        require_ocr_provider(actor)
         with transaction.atomic():
             query('SELECT pg_advisory_xact_lock(4317011)')
             ensure_queue_space(actor['id'])
@@ -259,6 +254,9 @@ def apply_correction(doc,change):
         field=apply_correction(doc,{'page':pi,'field':fi,'value':value.strip()})
         field.update(manuallyConfirmed=True,acceptedReading=index)
         return field
+    confirm_edit = change.get('confirmEdited', False)
+    if type(confirm_edit) is not bool or (confirm_edit and (type(change.get('version')) is not int or not isinstance(change.get('value'),str) or change.get('confirm') or 'acceptReading' in change)):
+        raise ApiError(400, 'Save and confirm an edited value using the current document version.')
     confirm = change.get('confirm', False)
     if type(confirm) is not bool or (confirm and ('value' in change or type(change.get('version')) is not int)):
         raise ApiError(400, 'Confirm the saved field using the current document version.')
@@ -267,6 +265,8 @@ def apply_correction(doc,change):
         raise ApiError(400,'Invalid correction.')
     try: field=doc['pages'][pi]['fields'][fi]
     except (IndexError,KeyError): raise ApiError(400,'Invalid correction.')
+    if confirm_edit and not value.strip() and not field.get('blankConfirmed'):
+        raise ApiError(400, 'Enter a value before confirming this field.')
     if confirm:
         if not field.get('value') and not field.get('blankConfirmed'):
             raise ApiError(400, 'Enter a value before confirming this field.')
@@ -280,6 +280,8 @@ def apply_correction(doc,change):
             for option in field['options']: option['state']='selected' if option['label']==value else 'unselected'
         field.setdefault('originalValue',field.get('rawValue',field.get('value','')))
         field.update(userEdited=True,value=value,reviewed=True,status='reviewed')
+        if confirm_edit:
+            field['manuallyConfirmed']=True
         if re.fullmatch(r'Service \d+',field['group']):
             line=next((r for r in doc['pages'][pi].get('serviceLines',[]) if r['line']==int(field['group'].split()[1])),None)
             names=['Service date from','Service date to','Place of service','Emergency indicator','CPT / HCPCS','Modifiers','Diagnosis pointer','Charge','Days / units','EPSDT / family plan','ID qualifier','Rendering provider ID']
@@ -351,7 +353,7 @@ def correct(request,actor,job_id):
         doc=worker.call('/verify','POST',doc)
         version=row['version']+1; doc['version']=version
         query('UPDATE documents SET result=%s,version=%s,updated_at=now() WHERE id=%s',[encoded({**doc,**({'fieldCorrections':corrections} if processing else {}),**({'readerCheckpoint':stored['readerCheckpoint']} if processing and 'readerCheckpoint' in stored else {})}),version,job_id])
-        action = 'document_field_confirmed' if payload.get('confirm') or 'acceptReading' in payload else 'document_updated'
+        action = 'document_field_confirmed' if payload.get('confirm') or payload.get('confirmEdited') or 'acceptReading' in payload else 'document_updated'
         metadata = {'count':len(fields),'fields':fields} if batch else fields[0]
         if 'acceptReading' in payload: metadata['acceptedReading']=payload['acceptReading']
         audit(request,actor,action,'documents',job_id,metadata)

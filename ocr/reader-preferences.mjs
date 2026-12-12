@@ -68,6 +68,10 @@ export function createReaderPreferences(pool, env, readerOptions = {}) {
       if (available) await pool.query('DELETE FROM user_ocr_preferences WHERE user_id=$1',[userId]);
       return publicSettings(userId);
     },
+    async manualReaderFor(userId) {
+      const row=await lookup(userId),key=decrypt(userId,row);
+      return key ? providerReader(providerConfig(row.provider,env),key,readerOptions) : null;
+    },
     async readerFor(userId,limits) {
       const row = await lookup(userId);
       const apiKey = row?.enabled ? decrypt(userId,row) : null;

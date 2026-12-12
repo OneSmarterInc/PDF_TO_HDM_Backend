@@ -1,7 +1,7 @@
 # Optional per-field AI checks
 
-Deploy both frontend and backend. No database migration is required. Existing
-OCR preferences and the Tesseract/RapidOCR pipeline are unchanged. Clicking
+Deploy both frontend and backend. No database migration is required. Normal uploads now always use Tesseract + RapidOCR, including accounts with
+legacy enabled API preferences. The upload screen has no API toggle. Clicking
 Check with AI never enables API processing globally or automatically changes a
 field's value, review state or saved edits. Use this reading puts the result
 into the normal editor; the user reviews and saves it.
@@ -21,9 +21,18 @@ model option is unavailable. Health checks do not load the model.
 
 OpenAI, Claude and Gemini use the existing `OCR_OPENAI_MODEL`, `OCR_CLAUDE_MODEL`
 and `OCR_GEMINI_MODEL` settings. The user enters and validates a key in the
-dialog. It is held in worker memory behind an owner-scoped random connection ID
-for 20 minutes and is not stored in the database or browser storage. Existing
-global OCR API-key preferences are never modified. A small provider request
+dialog. The validated key is encrypted with AES-256-GCM in the existing
+`user_ocr_preferences` table, scoped to that user, with automatic API processing
+disabled. One provider/key is saved per user; connecting another replaces it.
+The same account can reuse it across documents, logins, browser reloads and
+worker restarts. Another account cannot read or use it. The key is never returned
+to the browser. Disconnect API removes it (already running checks can finish).
+
+Configure the existing `OCR_USER_API_KEY_SECRET` as a persistent 64-character
+hex secret (32 bytes) on the backend/worker. Preserve its current value across
+deployments; changing it makes old keys unreadable. No additional database
+migration is required when the existing 006/007 preference migrations are applied.
+Missing secure storage disables API connection saving, never ordinary OCR uploads. A small provider request
 validates model access and quota; a successful check cannot guarantee future
 quota. Provider billing applies.
 
@@ -43,12 +52,12 @@ not a third automatic consensus vote. Blank/unreadable/provider failures remain
 distinct and never silently confirm a value.
 
 Checks/results are kept in worker memory for up to one hour. They are not an
-audit history. A worker restart loses connections and checks; polling reports
+audit history. A worker restart loses pending checks and results, but preserves saved keys; polling reports
 that the check expired or the service restarted. Reloading/closing the page
 does not save the displayed AI suggestion; save an accepted value through the
 normal editor. No automatic resubmission occurs after a restart.
 
 Validation covers queue bounds, duplicate clicks, owner isolation, cancellation,
-expired connections, provider rejection, pixel-preserving crops, and the UI
+saved-key restoration, disconnection, provider rejection, pixel-preserving crops, and the UI
 continuing to receive OCR fields during AI work. Real API/model inference and
 AWS memory consumption require validation with the configured deployment.

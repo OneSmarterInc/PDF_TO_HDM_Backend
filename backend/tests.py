@@ -227,23 +227,18 @@ class DocumentContracts(SimpleTestCase):
             self.assertEqual(error.exception.status,400);query.assert_not_called()
 
     @override_settings(PRODUCTION=True)
-    def test_production_upload_with_an_unusable_enabled_provider_never_queues(self):
-        owner_id = uuid.uuid4()
-        request = self.factory.post('/api/documents', b'%PDF-1.7', content_type='application/pdf')
-        with patch.dict(documents.os.environ, {'OCR_AI_PROVIDER': '', 'OCR_AI_API_KEY': ''}), \
-                patch.object(documents.worker, 'call', return_value={'canProcess': False}) as preferences, \
-                patch.object(documents, 'query') as query:
-            with self.assertRaises(security.ApiError) as error:
-                documents.documents(request, {'id': owner_id})
-        self.assertEqual(error.exception.status, 409)
-        preferences.assert_called_once_with(f'/ocr-preferences/{owner_id}')
-        query.assert_not_called()
-
-    @override_settings(PRODUCTION=True)
-    def test_production_allows_two_reader_mode_without_api_key(self):
-        actor = {'id': uuid.uuid4()}
-        with patch.object(documents.worker, 'call', return_value={'canProcess': True, 'enabled': False}):
-            documents.require_ocr_provider(actor)
+    def test_production_upload_queues_without_querying_api_preferences(self):
+        owner_id=uuid.uuid4()
+        request=self.factory.post('/api/documents',b'%PDF-1.7',content_type='application/pdf')
+        with patch.object(documents.worker,'call',return_value={'canProcess':False}) as calls, \
+             patch.object(documents.transaction,'atomic',side_effect=nullcontext), \
+             patch.object(documents,'one',return_value=None), \
+             patch.object(documents,'query'), patch.object(documents,'ensure_queue_space'), \
+             patch.object(documents,'audit'):
+            response=documents.documents(request,{'id':owner_id})
+        self.assertEqual(response.status_code,202)
+        self.assertEqual(calls.call_count,1)
+        self.assertEqual(calls.call_args.args[0],'/jobs')
 
     def test_poll_requests_compact_live_status_and_gets_full_result_on_completion(self):
         owner = {'id': uuid.uuid4()}
@@ -305,6 +300,18 @@ class DocumentContracts(SimpleTestCase):
 
 
 class AcceptOcrReadingContracts(SimpleTestCase):
+    def test_edited_value_can_be_saved_and_confirmed_atomically(self):
+        field={'group':'Patient','label':'Patient name','value':'OCR name','ocrComparison':{'agreed':False,'readings':[]}}
+        doc={'pages':[{'fields':[field]}]}
+        result=documents.apply_correction(doc,{'page':0,'field':0,'value':'Correct name','confirmEdited':True,'version':1})
+        self.assertEqual(result['value'],'Correct name')
+        self.assertTrue(result['manuallyConfirmed'])
+        self.assertTrue(result['userEdited'])
+        self.assertFalse(result['ocrComparison']['agreed'])
+        for extra in [{'version':None},{'value':'  '},{'confirm':True},{'confirmEdited':'true'}]:
+            with self.assertRaises(security.ApiError):
+                documents.apply_correction(doc,{'page':0,'field':0,'value':'New','confirmEdited':True,'version':1,**extra})
+
     def test_accepts_saved_reader_atomically_and_preserves_evidence(self):
         reading={'state':'read','text':' 00123 ','normalizedValue':'00123','reader':'Tesseract'}
         field={'group':'Service 1','label':'CPT / HCPCS','value':'','ocrComparison':{'readings':[reading]}}

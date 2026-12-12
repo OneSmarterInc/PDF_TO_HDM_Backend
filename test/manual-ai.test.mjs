@@ -5,6 +5,30 @@ const documentId='11111111-1111-4111-8111-111111111111';
 const input=(field=0)=>({documentId,page:0,field,method:'local'});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('saved connection resumes after queue restart without a session token and rejects other users/providers',async()=>{
+ const keys=new Map();
+ const saved={
+  get:async owner=>({savedConnection:keys.has(owner)?{method:keys.get(owner),saved:true}:null}),
+  connect:async(owner,provider)=>{keys.set(owner,provider);return {method:provider,saved:true};},
+  reader:async(owner,provider)=>keys.get(owner)===provider?()=>{}:null,
+  remove:async owner=>{keys.delete(owner);},
+ };
+ const make=()=>createManualAi({saved,prepare:async()=>({label:'Name'}),execute:async()=>({state:'read',text:'VALUE'})});
+ const first=make();
+ await first.connect('alice',{provider:'gemini',apiKey:'fake-test-key'});await first.close();
+ const next=make();
+ try{
+  assert.equal((await next.options('alice')).savedConnection.method,'gemini');
+  assert.equal((await next.options('bob')).savedConnection,null);
+  await assert.rejects(next.submit('bob',{...input(),method:'api',provider:'gemini'}),{status:409});
+  await assert.rejects(next.submit('alice',{...input(),method:'api',provider:'openai'}),{status:409});
+  const job=await next.submit('alice',{...input(),method:'api',provider:'gemini'});await tick();
+  assert.equal(next.get('alice',job.id).status,'complete');
+  await next.disconnect('alice');
+  await assert.rejects(next.submit('alice',{...input(1),method:'api',provider:'gemini'}),{status:409});
+ }finally{await next.close();}
+});
+
 test('manual checks are deduplicated, bounded, serialized and never mutate OCR fields',async()=>{
  let release,active=0,peak=0;
  const source={label:'Patient name',originalValue:'OCR VALUE'};

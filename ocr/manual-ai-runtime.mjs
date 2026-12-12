@@ -1,18 +1,26 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createManualAi,aiError} from './manual-ai.mjs';
-import {providerConfig,providerReader,verifyProviderKey} from './api-providers.mjs';
+import {ProviderConnectionError} from './api-providers.mjs';
+import {createReaderPreferences} from './reader-preferences.mjs';
 import {createOvisReader} from './ovis-ocr.mjs';
 
 export function manualAiRuntime({pool,env,runtime,ocrDir,python,run,liveDocument}){
  const origin=env.OCR_MANUAL_OVIS_ORIGIN||env.OCR_OVIS_ORIGIN;
  const localReader=origin?createOvisReader(origin):null;
- return createManualAi({localReader,
-  async connectApi(id,key){
-   const provider=providerConfig(id,env);let failure;
-   if(!await verifyProviderKey(provider,key,undefined,error=>{failure=error;}))throw aiError(409,failure?.message||'Provider connection failed.');
-   return providerReader(provider,key,{timeoutMs:60000});
+ const preferences=createReaderPreferences(pool,env,{timeoutMs:60000});
+ return createManualAi({localReader,saved:{
+  async get(owner){const settings=await preferences.get(owner);return {keyStorageAvailable:settings.available,savedConnection:settings.hasKey&&!settings.needsReplacement?{method:settings.provider,saved:true}:null,needsReplacement:settings.needsReplacement};},
+  async connect(owner,provider,apiKey){
+   try{
+    const result=await preferences.update(owner,{enabled:false,provider,apiKey});
+    if(!result)throw aiError(409,'Secure key storage is unavailable or another connection change is running. Ask your administrator to configure OCR_USER_API_KEY_SECRET.');
+    return {method:provider,saved:true};
+   }catch(error){throw error.status?error:aiError(409,error instanceof ProviderConnectionError?error.message:'Could not save the API connection. Please retry.');}
   },
+  async reader(owner,provider){const reader=await preferences.manualReaderFor(owner);return reader?.providerId===provider?reader:null;},
+  async remove(owner){await preferences.remove(owner);},
+ },
   async prepare(ownerId,{documentId,page:pi,field:fi}){
    const {rows}=await pool.query('SELECT result,status FROM documents WHERE id=$1 AND owner_id=$2',[documentId,ownerId]);
    if(!rows.length)throw aiError(404,'Document not found.');

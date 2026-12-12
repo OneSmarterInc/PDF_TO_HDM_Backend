@@ -242,7 +242,8 @@ async function processDocument(slot, job, profile) {
       record(profile, 'claimWriteMs', step);
       if (profile) profile.processingAtMs = Date.now();
       failureStage='preferences';
-      const readWithModel = await readerPreferences.readerFor(job.ownerId, perProviderLimits);
+      // AI is user-initiated per field; saved keys never enable upload-wide inference.
+      const readWithModel = null;
       const twoReaders=!readWithModel;
       job.readerMode=twoReaders?'two-reader':'three-reader';
       if(twoReaders&&coordinator){coordinator.diagnostics.mode='parallel-two-reader';coordinator.diagnostics.readers.ai.status='disabled';}
@@ -1135,7 +1136,8 @@ const server=http.createServer(async(req,res)=>{
  if(manual){
   const [,owner,action]=manual;
   try{
-   if(action==='options'&&req.method==='GET')return json(res,200,manualAi.options());
+   if(action==='options'&&req.method==='GET')return json(res,200,await manualAi.options(owner));
+   if(action==='connections'&&req.method==='DELETE')return json(res,200,await manualAi.disconnect(owner));
    if(action==='connections'&&req.method==='POST')return json(res,200,await manualAi.connect(owner,await body(req)));
    if(action==='checks'&&req.method==='POST')return json(res,202,await manualAi.submit(owner,await body(req)));
    if(action.startsWith('checks/')){

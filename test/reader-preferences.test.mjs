@@ -3,6 +3,32 @@ import assert from 'node:assert/strict';
 import {createReaderPreferences} from '../ocr/reader-preferences.mjs';
 import {defaultProviderReader,providerConfig,providerTransport,providerReader,verifyProviderKey} from '../ocr/api-providers.mjs';
 
+test('manual key persists encrypted across service instances and remains scoped to its owner',async()=>{
+ const rows=new Map();
+ const pool={async query(sql,[owner,enabled,encrypted_key,provider]){
+  if(sql.startsWith('SELECT'))return {rows:rows.has(owner)?[rows.get(owner)]:[]};
+  if(sql.startsWith('INSERT'))rows.set(owner,{enabled,encrypted_key,provider});
+  if(sql.startsWith('DELETE'))rows.delete(owner);
+ }};
+ const env={OCR_USER_API_KEY_SECRET:'ab'.repeat(32)};
+ const mock={fetchImpl:async()=>Response.json({choices:[{finish_reason:'stop',message:{content:'OK'}}]})};
+ const first=createReaderPreferences(pool,env,mock);
+ const settings=await first.update('alice',{enabled:false,provider:'openai',apiKey:'synthetic-persisted-key'});
+ assert.equal(settings.enabled,false);
+ assert.equal(rows.get('alice').encrypted_key.includes('synthetic-persisted-key'),false);
+ const restarted=createReaderPreferences(pool,env,mock);
+ assert.equal((await restarted.manualReaderFor('alice')).providerId,'openai');
+ assert.equal(await restarted.readerFor('alice'),null,'saved manual key does not enable automatic AI');
+ assert.equal(await restarted.manualReaderFor('bob'),null);
+ rows.set('bob',{...rows.get('alice')});
+ assert.equal(await restarted.manualReaderFor('bob'),null,'ciphertext cannot be reassigned to another owner');
+ const rotated=createReaderPreferences(pool,{OCR_USER_API_KEY_SECRET:'cd'.repeat(32)},mock);
+ assert.equal((await rotated.get('alice')).needsReplacement,true);
+ await restarted.remove('alice');
+ assert.equal(await first.manualReaderFor('alice'),null);
+ assert.equal((await restarted.get('alice')).hasKey,false);
+});
+
 for (const id of ['openai','claude','gemini']) test(id+' uses native authentication and validates connection',async()=>{
  const provider=providerConfig(id);
  let captured;

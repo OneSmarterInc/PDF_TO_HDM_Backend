@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 
 export const aiError=(status,message)=>Object.assign(new Error(message),{status});
 // A separate bounded queue: no OCR slot, OCR limiter, or document mutation.
-export function createManualAi({connectApi,localReader,prepare,execute,now=Date.now}) {
+export function createManualAi({connectApi,localReader,prepare,execute,saved,now=Date.now}) {
  const connections=new Map(),jobs=new Map(),connecting=new Set();
  let running=false,closed=false,drained=Promise.resolve();
  const publicJob=job=>({id:job.id,documentId:job.documentId,page:job.page,field:job.field,
@@ -31,7 +31,8 @@ export function createManualAi({connectApi,localReader,prepare,execute,now=Date.
   }
  }
  return {
-  options(){return {localAvailable:Boolean(localReader),providers:['openai','claude','gemini']};},
+  async options(ownerId){return {localAvailable:Boolean(localReader),providers:['openai','claude','gemini'],...(saved?await saved.get(ownerId):{})};},
+  async disconnect(ownerId){if(saved)await saved.remove(ownerId);for(const [id,c] of connections)if(c.ownerId===ownerId)connections.delete(id);return {ok:true};},
   async connect(ownerId,{provider,apiKey}){
    sweep();
    if(closed)throw aiError(503,'AI service is stopping.');
@@ -40,6 +41,7 @@ export function createManualAi({connectApi,localReader,prepare,execute,now=Date.
    if(connections.size>=100)throw aiError(429,'AI connections are busy. Retry later.');
    connecting.add(ownerId);
    try{
+    if(saved)return await saved.connect(ownerId,provider,apiKey);
     const reader=await connectApi(provider,apiKey);
     if(closed)throw aiError(503,'AI service is stopping.');
     for(const [id,c] of connections)if(c.ownerId===ownerId&&c.provider===provider)connections.delete(id);
@@ -58,11 +60,15 @@ export function createManualAi({connectApi,localReader,prepare,execute,now=Date.
    if(pending.length>=8||pending.filter(j=>j.ownerId===ownerId).length>=3||jobs.size>=500)throw aiError(429,'AI check queue is full. Wait for a check to finish.');
    const c=connections.get(connection);
    const reader=method==='local'?localReader:c?.ownerId===ownerId?c.reader:null;
-   if(!reader)throw aiError(409,method==='local'?'Server model is not configured.':'Reconnect your API key; the connection may have expired.');
-   const job={id:randomUUID(),ownerId,documentId,page,field,method:method==='local'?'Server model (OvisOCR3)':c.provider,status:'preparing',reader,controller:new AbortController()};
+   if(!reader&&!(method==='api'&&saved))throw aiError(409,method==='local'?'Server model is not configured.':'Reconnect your API key; the connection may have expired.');
+   const job={id:randomUUID(),ownerId,documentId,page,field,method:method==='local'?'Server model (OvisOCR3)':saved?input.provider:c.provider,status:'preparing',reader,controller:new AbortController()};
    // Reserve capacity before asynchronous I/O, including duplicate submissions.
    jobs.set(job.id,job);
    try{
+    if(method==='api'&&saved){
+     job.reader=await saved.reader(ownerId,input.provider);
+     if(!job.reader)throw aiError(409,'Reconnect your API key for the selected provider.');
+    }
     job.snapshot=await prepare(ownerId,input);
     if(job.controller.signal.aborted||closed){job.status='cancelled';job.expires=now()+60*60*1000;delete job.reader;delete job.snapshot;return publicJob(job);}
     job.label=job.snapshot.label;job.status='queued';void drain();return publicJob(job);
