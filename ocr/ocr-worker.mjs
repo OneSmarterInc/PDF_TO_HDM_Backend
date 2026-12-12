@@ -1,3 +1,4 @@
+import {manualAiRuntime} from './manual-ai-runtime.mjs';
 import {createPageFieldReader} from './page-field-reader.mjs';
 import {createDocumentStore,publicDocument,publicProgress} from './document-store.mjs';
 import {tesseractPreview} from './progressive-results.mjs';
@@ -1105,6 +1106,7 @@ if(!workerToken||workerToken.length<32)throw Error('OCR_WORKER_TOKEN must contai
 const workerPort=Number(process.env.OCR_WORKER_PORT||4319);
 const authorized=req=>{const token=Buffer.from(req.headers['x-worker-token']||''),expected=Buffer.from(workerToken);return token.length===expected.length&&timingSafeEqual(token,expected);};
 async function body(req){let size=0,chunks=[];for await(const chunk of req){size+=chunk.length;if(size>32*1024*1024)throw Error('Worker request too large');chunks.push(chunk);}return JSON.parse(Buffer.concat(chunks).toString()||'{}');}
+const manualAi=manualAiRuntime({pool,env:process.env,runtime,ocrDir,python,run,liveDocument:id=>{const job=slots.find(slot=>slot.candidate?.id===id)?.document;return job?publicDocument(job):null;}});
 const server=http.createServer(async(req,res)=>{
  if(!authorized(req))return json(res,403,{error:'Private worker access only.'});
  try{
@@ -1128,6 +1130,21 @@ const server=http.createServer(async(req,res)=>{
    }
    return settings ? json(res,200,settings) : json(res,409,{error:'Could not connect. Check the provider, API key, model access and account credits, then retry.'});
   }
+ }
+ const manual=url.pathname.match(/^\/manual-ai\/([a-f0-9-]{36})\/(options|connections|checks(?:\/[a-f0-9-]{36})?)$/);
+ if(manual){
+  const [,owner,action]=manual;
+  try{
+   if(action==='options'&&req.method==='GET')return json(res,200,manualAi.options());
+   if(action==='connections'&&req.method==='POST')return json(res,200,await manualAi.connect(owner,await body(req)));
+   if(action==='checks'&&req.method==='POST')return json(res,202,await manualAi.submit(owner,await body(req)));
+   if(action.startsWith('checks/')){
+    const id=action.split('/')[1];
+    if(req.method==='GET')return json(res,200,manualAi.get(owner,id));
+    if(req.method==='DELETE')return json(res,200,manualAi.cancel(owner,id));
+   }
+   return json(res,405,{error:'Method not allowed.'});
+  }catch(error){return json(res,error.status||500,{error:error.status?error.message:'AI check could not be started.'});}
  }
  if (url.pathname === '/jobs' && req.method === 'POST') {
   await body(req);
@@ -1178,12 +1195,13 @@ server.listen(workerPort, '127.0.0.1', () => {
 async function stop() {
   if (stopping) return;
   stopping = true;
+  const manualDrained=manualAi.close();
   clearInterval(discoveryTimer);
   clearInterval(cleanupTimer);
   setTimeout(() => process.exit(1), 90000).unref();
   const drained = new Promise(resolve => server.close(resolve));
   for (const slot of slots) slot.controller?.abort(new Error('Server shutting down'));
-  await Promise.allSettled(slots.map(slot => slot.running));
+  await Promise.allSettled([...slots.map(slot => slot.running),manualDrained]);
   await Promise.allSettled(slots.map(releaseEngine));
   await drained;
   await fs.rm(runtime, {recursive:true, force:true});

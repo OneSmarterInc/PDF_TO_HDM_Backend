@@ -10,6 +10,7 @@ from .accounts import accounts
 from .documents import documents
 from .db import one
 from . import worker
+from .manual_ai import manual_ai
 
 def ocr_preferences(request, actor):
     if settings.LOCAL_READER:
@@ -53,6 +54,8 @@ def dispatch(request,path=''):
             return auth(request,path.removeprefix('api/auth/'))
         if path.startswith('api/'):
             actor=require_user(request,admin=path.startswith('api/admin/'))
+            if path.startswith('api/ai/'):
+                return manual_ai(request, actor, path.removeprefix('api/ai/'))
             if path == 'api/settings/ocr':
                 return ocr_preferences(request, actor)
             if path.startswith('api/admin/'):
