@@ -7,3 +7,5 @@
 !artifacts/bin/**
 !artifacts/OvisOCR3-Q8_0.gguf
 !artifacts/mmproj-OvisOCR3-F16.gguf
+
+!lazy_server.py

@@ -72,7 +72,7 @@ function localOvisUrl(origin) {
 }
 
 export function createOvisReader(origin, options) {
-  return createCropReader(new URL('/v1/chat/completions', localOvisUrl(origin)), {model:'ovisocr3'}, {timeoutMs:60000,...options});
+  return createCropReader(new URL('/v1/chat/completions', localOvisUrl(origin)), {model:'ovisocr3'}, {timeoutMs:180000,...options});
 }
 
 export function ovisDeployment(env) {
