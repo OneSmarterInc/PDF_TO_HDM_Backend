@@ -12,7 +12,7 @@ import {OrderedFieldWindow} from './ordered-fields.mjs';
 
 import 'dotenv/config';
 import {createPool,databaseError} from '../db/index.mjs';
-import {audit,passwordPolicy} from '../security.mjs';
+import {cleanScratch,expireDocuments} from './maintenance.mjs';
 import http from 'node:http';
 import {availableParallelism} from 'node:os';
 import {serverConfig,pdfRenderTimeoutMs,pageOcrTimeoutMs} from '../deployment-config.mjs';
@@ -71,7 +71,7 @@ const {mode:modelMode,required:requireOvis,origin:localOvisOrigin} = ovisDeploym
 const {port,host,origin}=serverConfig();
 const renderTimeoutMs=pdfRenderTimeoutMs();
 pageOcrTimeoutMs(); // Validate page OCR configuration before accepting work.
-if(process.env.NODE_ENV==='production')passwordPolicy(process.env.TEMPORARY_PASSWORD);
+// Django issues per-account credentials. OCR never authenticates portal users.
 
 const platformPython=process.platform==='win32'?'Scripts/python.exe':'bin/python';
 
@@ -170,9 +170,7 @@ processLease.on('error',()=>{console.error('Worker database lease lost; stopping
 // Mixed legacy and replicated workers must never share the queue.
 const leaseSql=replica?'SELECT pg_try_advisory_lock_shared(4317010) AND pg_try_advisory_lock(4317011,hashtext($1)) AS locked':'SELECT pg_try_advisory_lock(4317010) AS locked';
 if(!(await processLease.query(leaseSql,replica?[replica]:[])).rows[0].locked)throw Error('OCR worker ID or database lease already in use.');
-// Only this database's worker holds the lease. Remove its prior transient OCR files before recovery.
-async function cleanPreviousRuntime(){for(const entry of await fs.readdir(runtimeBase)){if(entry!==path.basename(runtime)&&/^[a-f0-9-]{36}$/.test(entry))await fs.rm(path.join(runtimeBase,entry),{recursive:true,force:true}).catch(()=>{});}}
-await cleanPreviousRuntime();
+await cleanScratch(runtime,replica);
 
 
 
@@ -257,7 +255,6 @@ async function processDocument(slot, job, profile) {
       const turn=reserveStage(signal,priority);stageTurns.add(turn);return turn;
     };
     const earlyTurns=new Map();
-    const shortWait=promise=>abortable(Promise.race([promise,new Promise(resolve=>setTimeout(resolve,1500))]),signal);
     const endTurn=turn=>{if(turn){turn.release();stageTurns.delete(turn);}};
     let failureStage='setup';
     const runJob=(file,args,options)=>traceStage(failureStage,()=>file===python?runPython(slot,args[0],args.slice(1),{...options,signal}):run(file,args,{env:pythonEnv,...options,signal}),options.timeout);
@@ -476,8 +473,10 @@ async function processDocument(slot, job, profile) {
           if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
         }
         tessReady.get(page.number).resolve(lowMemory?slimPageData(data):data);
-        // Give this page's field checks a moment to ask for their turn.
-        if(lowMemory&&fieldSequence)await shortWait(locateSettled.get(page.number).promise);
+        // Wait only for the layout decision, never for crop completion. In low
+        // memory mode the locator uses this page's Tesseract data or embedded
+        // text and must not depend on the later RapidOCR pass.
+        if(lowMemory&&fieldSequence)await abortable(locateSettled.get(page.number).promise,tesseractSignal);
         if(lowMemory&&page!==pages.at(-1)){
           // If field checks wait, free the page worker (about 300 MB) and let
           // them run before the next page.
@@ -548,29 +547,35 @@ async function processDocument(slot, job, profile) {
         if(locate&&!isClaimInstructionPage(page.embeddedText)){
           early=(page===pages[0]&&firstLayout)||embeddedCoverage.get(page.number)?.mapped||locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true,allFields:true});
           if(!early){
-            const candidates=[
-              neuralReady.get(page.number).promise.then(async()=>{
+            const fromText=tessReady.get(page.number).promise.then(data=>
+              locatePriorityFields(page,tesseractLayoutTokens(data),data?.text,{allFields:true}));
+            // In serial mode RapidOCR runs after all layout decisions. Reading
+            // its files here would only duplicate the later coverage pass.
+            if(lowMemory){
+              early=await abortable(fromText.catch(()=>null),readySignal);
+            }else{
+              const fromNeural=neuralReady.get(page.number).promise.then(async()=>{
                 const tokens=JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
                 return locatePriorityFields(page,tokens,page.embeddedText||tokens.map(t=>t.text).join('\n'),{allFields:true});
-              }),
-              tessReady.get(page.number).promise.then(data=>{
-                const located=locatePriorityFields(page,tesseractLayoutTokens(data),data?.text,{allFields:true});
-                if(!located)settleLocate(page.number); // Tesseract cannot place this page: nothing to wait for.
-                return located;
-              }),
-            ].map(p=>p.then(value=>{if(!value)throw Error('Layout not ready');return value;}));
-            // A failed layout must not block the next Tesseract page behind
-            // the lower-priority RapidOCR pass. Keep page indexes stable.
-            if(lowMemory)void candidates[0].catch(()=>{});
-            early=await abortable((lowMemory?candidates[1]:Promise.any(candidates)).catch(()=>null),readySignal);
+              });
+              const candidates=[fromNeural,fromText].map(p=>p.then(value=>{
+                if(!value)throw Error('Layout not ready');
+                return value;
+              }));
+              early=await abortable(Promise.any(candidates).catch(()=>null),readySignal);
+            }
           }
+          if(!early?.fields.length)early=null;
           if(lowMemory&&!early)job.pages.push({number:page.number,fields:[],serviceLines:[],type:"Locating fields"});
           if(early){
             locatedPages.set(page.number,early);
             for(const field of early.fields)field.earlyLocated=true;
-            if(lowMemory&&early.fields.length){
-              earlyTurns.set(page.number,takeTurn(STAGE.crop));
+            if(lowMemory){
+              const turn=takeTurn(STAGE.crop);
+              earlyTurns.set(page.number,turn);
               settleLocate(page.number);
+              // Start the crop worker only after the full-page heap is released.
+              await abortable(turn.ready,readySignal);
             }
             // Dedicated crop worker avoids queuing behind full-page Tesseract.
             fieldWorker??=await createWorker('eng',1,tesseractOptions);
@@ -1340,10 +1345,10 @@ await discover();
 const discoveryTimer = setInterval(discover, 2000).unref();
 const cleanupTimer = setInterval(async () => {
   try {
-    if(retentionDays)await pool.query("DELETE FROM documents WHERE id IN (SELECT id FROM documents WHERE status IN ('complete','error') AND updated_at<now()-$1::int*interval '1 day' ORDER BY updated_at LIMIT 50 FOR UPDATE SKIP LOCKED)",[retentionDays]);
+    if(retentionDays)await expireDocuments(pool,retentionDays);
     await pool.query("DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'");
     await pool.query("DELETE FROM login_limits WHERE window_started<now()-interval '1 day'");
-  } catch { console.error('Session cleanup failed; will retry.'); }
+  } catch { console.error('Scheduled cleanup failed; will retry.'); }
 }, 60000).unref();
 server.listen(workerPort, '127.0.0.1', () => {
   if (profiling) coordinatorSetupMs = now() - workerStartup;

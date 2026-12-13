@@ -131,6 +131,24 @@ def session_response(data, token, max_age=28800):
 def rate_limit(key):
     return one("INSERT INTO login_limits(key,attempts) VALUES(%s,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN 1 ELSE login_limits.attempts+1 END,window_started=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN now() ELSE login_limits.window_started END RETURNING attempts",[key])['attempts']
 
+def login_delay(username, address):
+    # Keep the per-source cap. A distributed burst switches the account to
+    # spaced attempts, without letting rejected requests extend the cooldown.
+    with transaction.atomic():
+        source = rate_limit('ip:'+digest(address))
+        pair = rate_limit('user-ip:'+digest(username+':'+address))
+        if source > 100 or pair > 10:
+            return 900
+        account = digest(username)
+        if rate_limit('account:'+account) > 20:
+            admitted = one("""INSERT INTO login_limits(key,attempts) VALUES(%s,1)
+                ON CONFLICT(key) DO UPDATE SET window_started=now()
+                WHERE login_limits.window_started <= now()-interval '15 seconds'
+                RETURNING key""", ['cooldown:'+account])
+            if not admitted:
+                return 15
+    return 0
+
 AUTH_METHODS = {'login': 'POST', 'me': 'GET', 'logout': 'POST', 'password': 'POST'}
 
 def auth(request, action):
@@ -149,12 +167,14 @@ def auth(request, action):
         password=body.get('password')
         if not re.fullmatch('[a-z0-9][a-z0-9._-]{2,63}',username) or not isinstance(password,str) or len(password)>128:
             raise ApiError(400,'Enter a valid username and password.')
-        with transaction.atomic():
-            ip_count=rate_limit('ip:'+digest(client_ip(request) or ''))
-            user_count=rate_limit('user-ip:'+digest(username+':'+(client_ip(request) or '')))
-        if ip_count>100 or user_count>10:
+        address = client_ip(request) or ''
+        delay = login_delay(username, address)
+        if delay:
             audit(request,{'username':username},'login_failed','authentication',metadata={'reason':'rate_limited'})
-            raise ApiError(429,'Too many attempts. Try again in 15 minutes.')
+            wait = '15 seconds' if delay == 15 else '15 minutes'
+            response = JsonResponse({'error': f'Too many attempts. Try again in {wait}.'}, status=429)
+            response['Retry-After'] = str(delay)
+            return response
         user=one('SELECT * FROM users WHERE username=%s',[username])
         valid=password_verify(user['password_hash'] if user else dummy_hash,password)
         legacy_password = os.getenv('TEMPORARY_PASSWORD')
@@ -168,7 +188,8 @@ def auth(request, action):
             if not locked['active'] or locked['password_hash']!=user['password_hash']:
                 raise ApiError(401,'Invalid username or password.')
             query('DELETE FROM sessions WHERE token_hash=%s',[digest(request.COOKIES.get(cookie_name,''))])
-            query('DELETE FROM login_limits WHERE key=%s',['user-ip:'+digest(username+':'+(client_ip(request) or ''))])
+            query('DELETE FROM login_limits WHERE key IN (%s,%s,%s)',
+                  ['user-ip:'+digest(username+':'+address),'account:'+digest(username),'cooldown:'+digest(username)])
             token=new_session(locked)
             audit(request,locked,'admin_login' if locked['role']=='admin' else 'user_login','authentication',locked['id'])
         return session_response({'user':safe_user(locked),'csrf':digest('csrf:'+token)},token)

@@ -415,3 +415,27 @@ class PortalControls(SimpleTestCase):
             fetch.return_value=None
             with self.assertRaises(security.ApiError):
                 documents.documents(cached,actor,path)
+
+class LoginThrottleContracts(SimpleTestCase):
+    def test_distributed_attempts_have_a_shared_cooldown(self):
+        with patch.object(security.transaction, 'atomic', side_effect=nullcontext), \
+             patch.object(security, 'rate_limit', side_effect=[1,1,21,1,1,22,1,1,23]), \
+             patch.object(security, 'one', side_effect=[{'key':'ok'},None,{'key':'ok'}]) as check:
+            waits = [security.login_delay('qa_user', f'192.0.2.{n}') for n in range(1,4)]
+            self.assertEqual(waits, [0,15,0])
+            self.assertEqual(check.call_args_list[0].args[1],check.call_args_list[1].args[1])
+
+    def test_one_blocked_source_cannot_consume_account_slots(self):
+        with patch.object(security.transaction, 'atomic', side_effect=nullcontext), \
+             patch.object(security, 'rate_limit', side_effect=[11,11]):
+            self.assertEqual(security.login_delay('qa_user','192.0.2.1'),900)
+
+    def test_throttled_requests_skip_expensive_password_work(self):
+        request = RequestFactory().post('/api/auth/login',{'username':'qa_user','password':'test'},
+                                        content_type='application/json', HTTP_ORIGIN=security.settings.APP_ORIGIN)
+        with patch.object(security,'login_delay',return_value=15), patch.object(security,'audit'), \
+             patch.object(security,'password_verify') as verify:
+            response=security.auth(request,'login')
+            self.assertEqual(response.status_code,429)
+            self.assertEqual(response['Retry-After'],'15')
+            verify.assert_not_called()

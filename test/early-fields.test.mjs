@@ -109,3 +109,36 @@ test('early payment checks exclude potentially clipped provider numbers',()=>{
  const payment=locatePriorityFields(page,tokens,'REMITTANCE',{allFields:true});
  assert.deepEqual(payment.fields.map(f=>f.label),['Check / EFT number']);
 });
+
+test('hospital and payment layouts require upright pages and supported headers',()=>{
+ const samples=[
+   ['OCCURRENCE PAYER NAME DOCUMENT CONTROL',[token('SAMPLE',40,78)]],
+   ['REMITTANCE',[token('CHECK/EFT',50,110),token('123456',165,110)]],
+ ];
+ for(const [text,tokens] of samples){
+   const find=(overrides,options={})=>locatePriorityFields({...page,...overrides},tokens,text,{allFields:true,...options});
+   assert.equal(find({rotationDegrees:90}),null);
+   assert.equal(find({},{embedded:true}),null);
+   assert.equal(find({},{allFields:false}),null);
+   assert.equal(locatePriorityFields(page,[],text,{allFields:true}),null);
+   assert.ok(find({number:4}).fields.length>0);
+ }
+});
+
+test('hospital and payment headers stay isolated from service rows across scan resolutions',()=>{
+ for(const scale of [1,2,4]){
+   const scaled={...page,width:page.width*scale,height:page.height*scale,number:3};
+   const word=(text,x,y)=>token(text,x*scale,y*scale);
+   const payment=locatePriorityFields(scaled,[
+     word('02/03/2026',50,70),word('CHECK/EFT',50,110),word('00123456',175,110),
+     word('12/12/2025',50,280),word('GLOSSARY',30,400),word('987654',200,420),
+   ],'REMITTANCE CLAIM TOTALS',{allFields:true});
+   assert.deepEqual(payment.fields.map(f=>[f.label,f.rawValue]),[
+     ['Check / EFT number','00123456'],['Payment date','02/03/2026'],
+   ]);
+   const hospital=locatePriorityFields(scaled,[word('SAMPLE',40,80),word('99214',270,350)],
+     'OCCURRENCE PAYER NAME DOCUMENT CONTROL',{allFields:true});
+   assert.deepEqual(hospital.fields.map(f=>f.label),['Patient name']);
+   assert.deepEqual(hospital.serviceLines,[]);
+ }
+});
