@@ -1,5 +1,9 @@
 from copy import deepcopy
 import hashlib
+import subprocess
+import sys
+import threading
+
 import json
 import re
 import os
@@ -15,6 +19,22 @@ from .db import one, query, decoded, encoded
 from .security import ApiError, read_json, audit
 from .accounts import pagination
 from . import worker
+
+_page_slots = threading.BoundedSemaphore(1)
+
+def check_page_count(data):
+    # Keep PDFium out of the threaded API process.
+    with _page_slots:
+        try:
+            probe = subprocess.run([sys.executable, '-c',
+                'import sys,pypdfium2 as pdf; doc=pdf.PdfDocument(sys.stdin.buffer.read()); print(len(doc))'],
+                input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=True)
+            count = int(probe.stdout)
+        except (ValueError, subprocess.SubprocessError):
+            raise ApiError(400,'Cannot open this PDF. Check that it is readable and unlocked.')
+    if not 1 <= count <= 30:
+        raise ApiError(400,'Please upload a PDF with 1 to 30 pages.')
+
 
 DOCUMENT_SORTS = {
     'newest': 'created_at DESC, id DESC',
@@ -54,6 +74,7 @@ def list_documents(request, owner_id):
 
 def document(row):
     data=deepcopy(decoded(row['result']))
+    data.pop('workerAttempts', None)
     data.pop('readerCheckpoint', None)
     data.pop('fieldCorrections', None)
     data.update(id=str(row['id']),name=row['name'],sha256=row['sha256'],status=row['status'],version=row['version'])
@@ -104,6 +125,7 @@ def documents(request,actor,suffix=''):
         body_read_at = clock() if clock else 0
         if len(data)>30*1024*1024: raise ApiError(413,'Maximum PDF size is 30 MB.')
         if b'%PDF-' not in data[:1024]: raise ApiError(400,'Choose a valid PDF file.')
+        check_page_count(data)
         batch_id = parse_batch_id(request.headers['X-Batch-Id']) if 'X-Batch-Id' in request.headers else None
         job_id=str(uuid.uuid4()); name=unquote(request.headers.get('X-File-Name','Document.pdf'))[:200]
         checksum=hashlib.sha256(data).hexdigest()
@@ -176,7 +198,26 @@ def documents(request,actor,suffix=''):
         return JsonResponse({'ok':True,'cancelled':True})
     if request.method=='PATCH' and not asset:
         return correct(request,actor,job_id)
-    row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']])
+    if request.method=='GET' and asset and (asset=='original.pdf' or re.fullmatch(r'page-\d+\.png',asset)):
+        stored=one('''SELECT a.data FROM document_assets a JOIN documents d ON d.id=a.document_id
+                      WHERE d.id=%s AND d.owner_id=%s AND a.name=%s''',
+                   [job_id,actor['id'],'input.pdf' if asset=='original.pdf' else asset])
+        if not stored: raise ApiError(404,'Document not found.')
+        content=bytes(stored['data'])
+        if asset=='original.pdf': return HttpResponse(content,content_type='application/pdf')
+        tag='"'+hashlib.sha256(content).hexdigest()+'"'
+        response=HttpResponse(status=304) if request.headers.get('If-None-Match')==tag else HttpResponse(content,content_type='image/png')
+        response['ETag']=tag
+        response['Cache-Control']='private, no-cache, must-revalidate'
+        response['Vary']='Cookie'
+        return response
+    if request.method=='GET' and not asset:
+        row=one("""SELECT id,name,status,sha256,version,created_at,batch_id,
+                  CASE WHEN status IN ('queued','processing')
+                  THEN jsonb_build_object('fieldCorrections',result->'fieldCorrections')
+                  ELSE result END AS result FROM documents WHERE id=%s AND owner_id=%s""",[job_id,actor['id']])
+    else:
+        row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']])
     if not row: raise ApiError(404,'Document not found.')
     if asset == 'retry' and request.method == 'POST':
         with transaction.atomic():
@@ -186,7 +227,7 @@ def documents(request,actor,suffix=''):
                      'message': 'Waiting to process…', 'pages': [], 'completed': 0, 'total': 0,
                      'pageProgress': 0, 'forceFreshOcr': True}
             previous = decoded(row['result'])
-            for key in ('pipelineMode', 'readerCheckpoint'):
+            for key in ('pipelineMode', 'readerCheckpoint', 'fieldCorrections'):
                 if key in previous:
                     reset[key] = previous[key]
             updated = one("""UPDATE documents SET status='queued',result=%s,version=version+1,updated_at=now()
@@ -210,32 +251,33 @@ def documents(request,actor,suffix=''):
     if asset=='export.xlsx':
         if row['status']!='complete': raise ApiError(409,'Wait for the PDF to finish processing.')
         data=document(row); data['includeRaw']=request.GET.get('raw')=='1'
-        content=worker.call('/export','POST',data,binary=True,timeout=130)
+        content=worker.call('/export','POST',data,binary=True,timeout=150)
         audit(request,actor,'document_exported','documents',job_id,{'format':'xlsx'})
         response=HttpResponse(content,content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         filename=re.sub(r'\.pdf$','',row['name'],flags=re.I)+'.xlsx'
         response['Content-Disposition']="attachment; filename=\"claims.xlsx\"; filename*=UTF-8''"+quote(filename,safe='')
         return response
-    if asset:
-        stored=one('SELECT data FROM document_assets WHERE document_id=%s AND name=%s',[job_id,'input.pdf' if asset=='original.pdf' else asset])
-        if not stored: raise ApiError(404,'Document preview unavailable.')
-        return HttpResponse(bytes(stored['data']),content_type='application/pdf' if asset=='original.pdf' else 'image/png')
+    if asset: raise ApiError(404,'Document preview unavailable.')
     if row['status'] in ('queued','processing'):
         try:
             path='/jobs/'+str(job_id)
             if request.GET.get('progress')=='1':
                 path+='?progress=1'
+            elif re.fullmatch(r'start|[0-9a-f-]{36}',request.GET.get('since','')) and not decoded(row['result']).get('fieldCorrections'):
+                path+='?since='+request.GET['since']
             state=worker.call(path)
             if state.get('active'):
                 live=state['document']
                 if 'pages' in live:
-                    merge_field_corrections(live,decoded(row['result']).get('fieldCorrections',{}))
+                    merge_field_corrections(live,decoded(row['result']).get('fieldCorrections') or {})
                 live['version']=row['version']
                 live['previewRevision']=str(live.get('previewRevision',0))+':'+str(row['version'])
                 return JsonResponse({**live, 'created_at': row['created_at'], 'batch_id': row['batch_id']})
             # Processing may have completed between the database and worker reads.
-            row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']]) or row
-        except ApiError: pass
+            row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']])
+        except ApiError:
+            row=one('SELECT * FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']])
+        if not row: raise ApiError(404,'Document not found.')
     return JsonResponse(document(row))
 
 def apply_correction(doc,change):
@@ -352,7 +394,7 @@ def correct(request,actor,job_id):
             fields.append({'page':target[0]+1,'field':field['label']})
         doc=worker.call('/verify','POST',doc)
         version=row['version']+1; doc['version']=version
-        query('UPDATE documents SET result=%s,version=%s,updated_at=now() WHERE id=%s',[encoded({**doc,**({'fieldCorrections':corrections} if processing else {}),**({'readerCheckpoint':stored['readerCheckpoint']} if processing and 'readerCheckpoint' in stored else {})}),version,job_id])
+        query('UPDATE documents SET result=%s,version=%s,updated_at=now() WHERE id=%s',[encoded({**doc,**({'workerAttempts':stored['workerAttempts']} if 'workerAttempts' in stored else {}),**({'fieldCorrections':corrections} if processing else {}),**({'readerCheckpoint':stored['readerCheckpoint']} if processing and 'readerCheckpoint' in stored else {})}),version,job_id])
         action = 'document_field_confirmed' if payload.get('confirm') or payload.get('confirmEdited') or 'acceptReading' in payload else 'document_updated'
         metadata = {'count':len(fields),'fields':fields} if batch else fields[0]
         if 'acceptReading' in payload: metadata['acceptedReading']=payload['acceptReading']

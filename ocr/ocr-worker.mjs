@@ -4,6 +4,8 @@ import {createDocumentStore,publicDocument,publicProgress} from './document-stor
 import {tesseractPreview} from './progressive-results.mjs';
 import {fieldSequenceEnabled,orderFieldTargets,fieldCompletionGate} from './field-sequence.mjs';
 import {applyThreeReaderComparison} from './accuracy.mjs';
+import {createExportQueue} from './export-queue.mjs';
+import {previewDelta} from './preview-delta.mjs';
 import {locatePriorityFields,tesseractLayoutTokens,mergeLocatedPage,completedFieldReady,embeddedCoverageLayout,rapidSingleLineField} from './early-fields.mjs';
 import {OrderedFieldWindow} from './ordered-fields.mjs';
 
@@ -147,11 +149,16 @@ let scanning = false;
 let rescan = false;
 let stopping = false;
 
-let exporting=false;
+const exportsQueue=createExportQueue();
+const retentionDays=Number(process.env.DOCUMENT_RETENTION_DAYS||0);
+if(!Number.isSafeInteger(retentionDays)||retentionDays<0)throw Error('Invalid DOCUMENT_RETENTION_DAYS');
+const replica=process.env.OCR_WORKER_ID||'';
+if(replica&&!/^[a-zA-Z0-9_-]{1,64}$/.test(replica))throw Error('Invalid OCR_WORKER_ID');
+
 
 const databaseIdentity=new URL(process.env.DATABASE_URL);
 const runtimeRoot=path.resolve(process.env.RUNTIME_DIR||path.join(root,'.runtime'));
-const runtimeBase=path.join(runtimeRoot,createHash('sha256').update(databaseIdentity.host+databaseIdentity.pathname).digest('hex').slice(0,16));
+const runtimeBase=path.join(runtimeRoot,createHash('sha256').update(databaseIdentity.host+databaseIdentity.pathname).digest('hex').slice(0,16),replica||'single');
 if(!path.resolve(runtimeBase).startsWith(runtimeRoot+path.sep))throw Error('Invalid runtime path');
 const runtime=path.join(runtimeBase,randomUUID());
 await fs.mkdir(runtime,{recursive:true});
@@ -160,7 +167,9 @@ await fs.mkdir(path.join(root,'models'),{recursive:true});
 const store=createDocumentStore(pool,runtime);
 const processLease=await pool.connect();
 processLease.on('error',()=>{console.error('Worker database lease lost; stopping for safe recovery.');process.exit(1);});
-if(!(await processLease.query('SELECT pg_try_advisory_lock(4317010) AS locked')).rows[0].locked)throw Error('Another OCR server is already using this database.');
+// Mixed legacy and replicated workers must never share the queue.
+const leaseSql=replica?'SELECT pg_try_advisory_lock_shared(4317010) AND pg_try_advisory_lock(4317011,hashtext($1)) AS locked':'SELECT pg_try_advisory_lock(4317010) AS locked';
+if(!(await processLease.query(leaseSql,replica?[replica]:[])).rows[0].locked)throw Error('OCR worker ID or database lease already in use.');
 // Only this database's worker holds the lease. Remove its prior transient OCR files before recovery.
 async function cleanPreviousRuntime(){for(const entry of await fs.readdir(runtimeBase)){if(entry!==path.basename(runtime)&&/^[a-f0-9-]{36}$/.test(entry))await fs.rm(path.join(runtimeBase,entry),{recursive:true,force:true}).catch(()=>{});}}
 await cleanPreviousRuntime();
@@ -402,12 +411,16 @@ async function processDocument(slot, job, profile) {
         profile.tesseractWarm = !!slot.worker;
         profile.tesseractInitMs = 0;
       }
+      // Decide synchronously whether the first crop is possible. A page needing
+      // Tesseract must never wait on its own layout promise.
+      const firstLayout=lowMemory&&streaming&&fieldSequence&&pages.length&&!isClaimInstructionPage(pages[0].embeddedText)
+        ? embeddedCoverage.get(pages[0].number)?.mapped||locatePriorityFields(pages[0],pages[0].layoutTokens,pages[0].embeddedText,{embedded:true,allFields:true}):null;
       let tesseractTask=trackPageEngine(job.pageEngines,'tesseract',()=>traceStage('page_ocr',async()=>{
       let tesseractTurn=null;
       try{
-      if(lowMemory&&fieldSequence&&pages.length&&(embeddedCoverage.has(pages[0].number)||pages[0].layoutTokens?.length)){
+      if(lowMemory&&fieldSequence&&streaming&&pages.length&&firstLayout){
         // A searchable first page needs no reader to find its fields. Let its field checks ask first.
-        await shortWait(locateSettled.get(pages[0].number).promise);
+        await abortable(locateSettled.get(pages[0].number).promise,signal);
       }
       tesseractTurn=takeTurn(STAGE.tesseract);
       tesseractAsked.resolve();
@@ -533,7 +546,7 @@ async function processDocument(slot, job, profile) {
       for(const {page,locate} of passes){
         let early=locatedPages.get(page.number);
         if(locate&&!isClaimInstructionPage(page.embeddedText)){
-          early=embeddedCoverage.get(page.number)?.mapped||locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true,allFields:true});
+          early=(page===pages[0]&&firstLayout)||embeddedCoverage.get(page.number)?.mapped||locatePriorityFields(page,page.layoutTokens,page.embeddedText,{embedded:true,allFields:true});
           if(!early){
             const candidates=[
               neuralReady.get(page.number).promise.then(async()=>{
@@ -546,11 +559,19 @@ async function processDocument(slot, job, profile) {
                 return located;
               }),
             ].map(p=>p.then(value=>{if(!value)throw Error('Layout not ready');return value;}));
-            early=await abortable(Promise.any(candidates).catch(()=>null),readySignal);
+            // A failed layout must not block the next Tesseract page behind
+            // the lower-priority RapidOCR pass. Keep page indexes stable.
+            if(lowMemory)void candidates[0].catch(()=>{});
+            early=await abortable((lowMemory?candidates[1]:Promise.any(candidates)).catch(()=>null),readySignal);
           }
+          if(lowMemory&&!early)job.pages.push({number:page.number,fields:[],serviceLines:[],type:"Locating fields"});
           if(early){
             locatedPages.set(page.number,early);
             for(const field of early.fields)field.earlyLocated=true;
+            if(lowMemory&&early.fields.length){
+              earlyTurns.set(page.number,takeTurn(STAGE.crop));
+              settleLocate(page.number);
+            }
             // Dedicated crop worker avoids queuing behind full-page Tesseract.
             fieldWorker??=await createWorker('eng',1,tesseractOptions);
             job.pages.push(early);job.previewRevision++;
@@ -558,7 +579,7 @@ async function processDocument(slot, job, profile) {
             pending.push(...fields);coordinator?.register(fields);job.verifyTotal=pending.length;
             job.processingPhase='verifying';
             const finished=Promise.withResolvers();earlyBatches.set(page.number,finished);
-            if(lowMemory&&fields.length)earlyTurns.set(page.number,takeTurn(STAGE.crop));
+
             settleLocate(page.number);
             yield fields;
             // The generator can be prefetched: wait for publication before
@@ -603,7 +624,10 @@ async function processDocument(slot, job, profile) {
         }
 
         if(early)organized=mergeLocatedPage(early,organized);
-        else job.pages.push(organized);
+        else {
+          const index=job.pages.findIndex(p=>p.number===page.number);
+          if(index<0)job.pages.push(organized);else job.pages[index]=organized;
+        }
         job.previewRevision++;
 
         job.completed = page.number;
@@ -1102,6 +1126,27 @@ async function releaseEngine(slot) {
   if (worker) await worker.terminate().catch(() => {});
 }
 
+// Replicas have independent local worker APIs. Publish at most one snapshot
+// per interval so another API replica can serve progress and edits.
+function publishSharedProgress(job,slot){
+  let pending,revision;
+  async function tick(){
+    const next=[job.previewRevision,job.pageProgress,job.completed,job.message].join('|');
+    if(next===revision)return;
+    const snapshot={...publicDocument(job),...publicProgress(job)};
+    const saved=await pool.query(`UPDATE documents SET result=result || $2::jsonb
+      WHERE id=$1 AND status='processing' RETURNING id`,[job.id,snapshot]);
+    if(!saved.rowCount&&!job.persisting)slot.controller?.abort(new Error('Document no longer active'));
+    revision=next;
+  }
+  const timer=setInterval(()=>{
+    if(!pending&&job.status==='processing'&&!job.persisting){
+      pending=tick().catch(()=>console.error('Shared progress unavailable')).finally(()=>{pending=null;});
+    }
+  },3000).unref();
+  return async()=>{clearInterval(timer);await pending;};
+}
+
 async function runSlot(slot, candidate) {
   const started = now();
   const profile = profiling ? {
@@ -1110,13 +1155,25 @@ async function runSlot(slot, candidate) {
     limitOpenCvThreads: pythonEnv.OCR_LIMIT_OPENCV_THREADS === '1',
   } : null;
   try {
+    // Count before loading assets so an OOM during setup also consumes an attempt.
+    const claim=await pool.query(`UPDATE documents SET
+      status=CASE WHEN COALESCE((result->>'workerAttempts')::int,0)>=3 THEN 'error' ELSE 'processing' END,
+      result=CASE WHEN COALESCE((result->>'workerAttempts')::int,0)>=3 THEN
+        result || jsonb_build_object('status','error','message','Processing interrupted repeatedly. Review the document before retrying.')
+        ELSE result || jsonb_build_object('workerAttempts',COALESCE((result->>'workerAttempts')::int,0)+1) END,
+      updated_at=now() WHERE id=$1 AND owner_id=$2 AND status IN ('queued','processing') RETURNING status`,[candidate.id,candidate.owner_id]);
+    if(claim.rows[0]?.status!=='processing')return;
     const job = await store.load(candidate.id, candidate.owner_id, profile);
     if (profile && job) profile.createdAtMs = job.created;
     if (!job || !['queued', 'processing'].includes(job.status) || slot.controller.signal.aborted) return;
     job.status = 'queued';
     job.pages = [];
+    delete job.workerAttempts;
+    delete job.partialResultsAvailable;
     slot.document = job;
-    await processDocument(slot, job, profile);
+    const stopPublishing=replica?publishSharedProgress(job,slot):null;
+    try{await processDocument(slot, job, profile);}
+    finally{if(stopPublishing)await stopPublishing();}
   } catch (error) {
     slot.retryLater = true;
     console.error('OCR job setup failed:',JSON.stringify(processingFailure(error,{documentId:candidate.id,stage:'setup'}).diagnostic));
@@ -1135,6 +1192,7 @@ async function runSlot(slot, candidate) {
         else console.info(line);
       } catch { /* A diagnostic sink failure cannot fail extraction. */ }
     }
+    if(replica)await processLease.query('SELECT pg_advisory_unlock(4317012,hashtext($1))',[candidate.id]).catch(()=>process.exit(1));
     slot.running = null;
     slot.controller = null;
     slot.retryLater = false;
@@ -1165,8 +1223,15 @@ async function discover() {
       const runningOwners = running.map(candidate => candidate.owner_id);
       for (const slot of slots) {
         if (slot.running || !candidates.length) continue;
-        const candidate = nextDocument(candidates, runningOwners, lastServed);
-        candidates.splice(candidates.indexOf(candidate), 1);
+        let candidate;
+        while(candidates.length&&!stopping){
+          const next=nextDocument(candidates,runningOwners,lastServed);
+          candidates.splice(candidates.indexOf(next),1);
+          if(!replica||(await processLease.query('SELECT pg_try_advisory_lock(4317012,hashtext($1)) AS ok',[next.id])).rows[0].ok){
+            candidate=next;break;
+          }
+        }
+        if(!candidate||stopping)break;
         runningOwners.push(candidate.owner_id);
         lastServed.set(candidate.owner_id, ++dispatchOrder);
         slot.candidate = candidate;
@@ -1239,10 +1304,19 @@ const server=http.createServer(async(req,res)=>{
   const slot = slots.find(item => item.running && item.candidate.id === match[1]);
   const job = slot?.document;
   if (req.method === 'GET') {
+   if(!job&&replica){
+     const remote=(await pool.query("SELECT result - 'workerAttempts' - 'readerCheckpoint' - 'fieldCorrections' AS doc FROM documents WHERE id=$1 AND status='processing'",[match[1]])).rows[0]?.doc;
+     if(remote?.status==='processing'){
+       const document=url.searchParams.get('progress')==='1'?publicProgress(remote):remote;
+       return json(res,200,{active:true,document});
+     }
+   }
    if (!job || (['complete','error'].includes(job.status) && !job.persisting)) return json(res, 200, {active:false});
    const state = job.persisting ? {status:'processing',message:'Saving verified results…'} : {};
     const document=url.searchParams.get('progress')==='1'?publicProgress(job):publicDocument(job);
-    return json(res, 200, {active:true,document:{...document, ...state}});
+    const since=url.searchParams.get('since');
+    const result=since&&job.status==='processing'&&document.pages?previewDelta(job,document,since):document;
+    return json(res, 200, {active:true,document:{...result, ...state}});
   }
   if (req.method === 'DELETE') {
    if (job) job.cancelled = true;
@@ -1252,10 +1326,10 @@ const server=http.createServer(async(req,res)=>{
  }
  if(url.pathname==='/verify'&&req.method==='POST'){const doc=await body(req);verifyDocument(doc);return json(res,200,doc);}
  if(url.pathname==='/export'&&req.method==='POST'){
-  if(exporting)return json(res,429,{error:'Another Excel export is running. Try again shortly.'});
-  exporting=true;const id=randomUUID(),input=path.join(runtime,id+'.json'),output=path.join(runtime,id+'.xlsx');
+  if(!await exportsQueue.acquire(res))return json(res,429,{error:'Export queue busy. Retry shortly.'});
+  const id=randomUUID(),input=path.join(runtime,id+'.json'),output=path.join(runtime,id+'.xlsx');
   try{await fs.writeFile(input,JSON.stringify(await body(req)));await run(process.execPath,[path.join(root,'excel/build.mjs'),input,output],{timeout:120000,windowsHide:true,maxBuffer:1024*1024});const bytes=await fs.readFile(output);res.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});res.end(bytes);}
-  finally{exporting=false;await fs.rm(input,{force:true});await fs.rm(output,{force:true});}return;
+  finally{exportsQueue.release();await fs.rm(input,{force:true});await fs.rm(output,{force:true});}return;
  }
  json(res,404,{error:'Worker operation not found.'});
  }catch(e){console.error('Worker operation failed:',e.code||e.name);if(!res.headersSent)json(res,500,{error:'Document worker could not complete the operation.'});}
@@ -1266,6 +1340,7 @@ await discover();
 const discoveryTimer = setInterval(discover, 2000).unref();
 const cleanupTimer = setInterval(async () => {
   try {
+    if(retentionDays)await pool.query("DELETE FROM documents WHERE id IN (SELECT id FROM documents WHERE status IN ('complete','error') AND updated_at<now()-$1::int*interval '1 day' ORDER BY updated_at LIMIT 50 FOR UPDATE SKIP LOCKED)",[retentionDays]);
     await pool.query("DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'");
     await pool.query("DELETE FROM login_limits WHERE window_started<now()-interval '1 day'");
   } catch { console.error('Session cleanup failed; will retry.'); }

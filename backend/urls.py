@@ -1,3 +1,4 @@
+import os
 import logging
 import re
 from django.urls import re_path
@@ -20,6 +21,8 @@ def ocr_preferences(request, actor):
         return JsonResponse(worker.call(path, request.method))
     if request.method == 'PATCH':
         payload = read_json(request, 4096)
+        if settings.PRODUCTION and os.getenv('ALLOW_PERSONAL_AI_KEYS')!='1' and (payload.get('enabled') is not False or payload.get('apiKey')):
+            raise ApiError(403,'External AI is disabled by your administrator.')
         if payload.keys() - {'enabled', 'apiKey', 'provider'} or type(payload.get('enabled')) is not bool:
             raise ApiError(400, 'Choose whether to use an OCR API key.')
         if payload.get('provider') not in (None, 'openai', 'claude', 'gemini'):

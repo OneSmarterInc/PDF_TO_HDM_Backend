@@ -2,12 +2,29 @@ import {organize,getLines} from './extract.mjs';
 import {extractAccurate} from './accuracy.mjs';
 import {formVersion} from '../excel/data.mjs';
 
-// Layout evidence is not a reader vote. Only anchored professional forms can
+// Layout evidence is not a reader vote. Only supported forms can
 // enter this path; unknown/scanned layouts fall back to the page readers.
 export function locatePriorityFields(page,tokens,text=page.embeddedText,{embedded=false,allFields=false}={}){
   const data={text,blocks:[]};
   const organized=organize(data,page);
-  if(organized.type!=='Professional claim')return null;
+  if(organized.type!=='Professional claim'){
+    if(!allFields||embedded||page.rotationDegrees||!tokens?.length)return null;
+    // Only stable header fields can be offered early. Service and adjustment
+    // row numbers depend on complete page coverage.
+    const hospital=organized.type==='Hospital claim';
+    const allowed=hospital?['Patient name','Date of birth','Patient control number','Medical record number']:
+      // Word boxes can clip the first digit of a provider ID. Keep these
+      // identifiers on the independent page layout path.
+      ['Payment date','Check / EFT number'];
+    if(hospital){
+      const header=/PATIENT\s+CONTROL|TYPE\s+OF\s+BILL/i.test(text)&&/STATEMENT\s+COVERS|REVENUE\s+CODE|OCCURRENCE/i.test(text);
+      const sections=/OCCURRENCE/i.test(text)&&/PAYER\s+NAME/i.test(text)&&/DOCUMENT\s+CONTROL/i.test(text);
+      if(!header&&!sections)return null;
+    }else if(organized.type!=='Payment explanation'||!/CLAIM\s*TOTALS|REMITTANCE/i.test(text))return null;
+    const result=extractAccurate(tokens,data,organized);
+    const fields=result.fields.filter(f=>allowed.includes(f.label)&&f.rawValue?.trim()&&f.bbox.x0>=0&&f.bbox.y0>=0&&f.bbox.x1<=page.width&&f.bbox.y1<=page.height);
+    return fields.length?{...organized,fields,warnings:[],checkboxRequests:[],serviceLines:[]}:null;
+  }
   const headings=(tokens||[]).filter(t=>typeof t.text==='string'&&t.bbox&&['x0','y0','x1','y1'].every(k=>Number.isFinite(t.bbox[k]))&&t.bbox.y1-t.bbox.y0<page.height*.03)
     .map(t=>({...t,text:t.text.split(/\r?\n/)[0]}));
   // Headings establish alignment; word boxes discover populated fields. Their
@@ -27,7 +44,7 @@ export function locatePriorityFields(page,tokens,text=page.embeddedText,{embedde
 
 export function tesseractLayoutTokens(data){
   return getLines(data?.blocks).flatMap(line=>[
-    ...(/^(?:2PATIENT|4INSURED|25FEDERAL)/.test((line.text||'').toUpperCase().replace(/[^A-Z0-9]/g,''))
+    ...((/^(?:CLAIM\s*TOTALS|CHECK\/EFT)/i.test(line.text||'')||/^(?:2PATIENT|4INSURED|25FEDERAL)/.test((line.text||'').toUpperCase().replace(/[^A-Z0-9]/g,'')))
       ?[{text:line.text,confidence:line.confidence||0,bbox:line.bbox}]:[]),...(line.words||[])]);
 }
 

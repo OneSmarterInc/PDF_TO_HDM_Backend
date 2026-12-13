@@ -97,3 +97,15 @@ test('disputed early crops are rechecked using the full layout without double-co
   assert.equal(reader.failedFields,0);assert.equal(reader.successfulFields,1);assert.equal(reader.retryCount,1);
  }
 });
+
+test('hospital headers need corroborating layout anchors before early crops',()=>{
+ const tokens=[token('SAMPLE',40,78)];
+ assert.equal(locatePriorityFields(page,tokens,'TYPE OF BILL',{allFields:true}),null);
+ const hospital=locatePriorityFields(page,tokens,'OCCURRENCE PAYER NAME DOCUMENT CONTROL',{allFields:true});
+ assert.deepEqual(hospital.fields.map(f=>f.label),['Patient name']);
+});
+test('early payment checks exclude potentially clipped provider numbers',()=>{
+ const tokens=[token('PROVIDER',50,90),token('123456789',165,90),token('CHECK/EFT',50,110),token('123456',165,110)];
+ const payment=locatePriorityFields(page,tokens,'REMITTANCE',{allFields:true});
+ assert.deepEqual(payment.fields.map(f=>f.label),['Check / EFT number']);
+});

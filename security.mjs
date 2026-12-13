@@ -10,7 +10,7 @@ async function boundedPasswordWork(work){if(passwordWork>=4)throw new HttpError(
 export const passwordHash=value=>boundedPasswordWork(()=>argon2.hash(value,{type:argon2.argon2id,memoryCost:65536,timeCost:3,parallelism:1}));
 const verifyPassword=(hash,value)=>boundedPasswordWork(()=>argon2.verify(hash,value));
 export function passwordPolicy(value,username=''){
- if(typeof value!=='string'||value.length<6||value.length>128||value.trim().length<6)throw new HttpError(400,'Use a password or passphrase of 6–128 characters.');
+ if(typeof value!=='string'||value.length<15||value.length>128||value.trim().length<15)throw new HttpError(400,'Use a password or passphrase of 15–128 characters.');
  if(/^(password|qwerty|letmein|123456|admin)/i.test(value)||/^(.)\1+$/.test(value)||(username.length>3&&value.toLowerCase().includes(username.toLowerCase())))throw new HttpError(400,'Choose a less predictable password without your username.');
 }
 export async function readJson(req){let size=0,parts=[];for await(const b of req){size+=b.length;if(size>16384)throw new HttpError(413,'Request is too large.');parts.push(b);}try{const data=JSON.parse(Buffer.concat(parts).toString('utf8'));if(!data||Array.isArray(data)||typeof data!=='object')throw Error();return data;}catch{throw new HttpError(400,'Invalid JSON request.');}}
@@ -25,7 +25,7 @@ export function createSecurity(pool,origin){
  const production=process.env.NODE_ENV==='production',cookieName=production?'__Host-clarity':'clarity_session';
  if(production&&!origin.startsWith('https://'))throw Error('Production APP_ORIGIN must use HTTPS.');
  const dummy=passwordHash(randomBytes(32).toString('hex'));
- const cookie=(res,token,seconds=28800)=>res.setHeader('Set-Cookie',`${cookieName}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${seconds}${production?'; Secure':''}`);
+ const cookie=(res,token,seconds=28800)=>res.setHeader('Set-Cookie',`${cookieName}=${token}; Path=/; HttpOnly; SameSite=${production&&process.env.CROSS_SITE_SESSION==='1'?'None':'Strict'}; Max-Age=${seconds}${production?'; Secure':''}`);
  const tokenOf=req=>(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(cookieName+'='))?.slice(cookieName.length+1)||'';
  async function identify(req){
   const token=tokenOf(req);if(!/^[a-f0-9]{64}$/.test(token))return null;
@@ -49,7 +49,7 @@ export function createSecurity(pool,origin){
   if(url.pathname==='/api/auth/login'&&req.method==='POST'){
    originCheck(req);const b=await readJson(req),username=typeof b.username==='string'?b.username.toLowerCase().trim():'';
    if(!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(username)||typeof b.password!=='string'||b.password.length>128)throw new HttpError(400,'Enter a valid username and password.');
-   const limits=await transaction(pool,async c=>{const counts=[];for(const key of ['ip:'+digest(ctx.ip||''),'user:'+digest(username)]){const r=await c.query("INSERT INTO login_limits(key,attempts) VALUES($1,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN 1 ELSE login_limits.attempts+1 END,window_started=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN now() ELSE login_limits.window_started END RETURNING attempts",[key]);counts.push(r.rows[0].attempts);}return counts;});
+   const limits=await transaction(pool,async c=>{const counts=[];for(const key of ['ip:'+digest(ctx.ip||''),'user-ip:'+digest(JSON.stringify([username,ctx.ip]))]){const r=await c.query("INSERT INTO login_limits(key,attempts) VALUES($1,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN 1 ELSE login_limits.attempts+1 END,window_started=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN now() ELSE login_limits.window_started END RETURNING attempts",[key]);counts.push(r.rows[0].attempts);}return counts;});
    if(limits[0]>100||limits[1]>10){await audit(pool,{username},'login_failed','authentication',null,{reason:'rate_limited'},ctx);throw new HttpError(429,'Too many attempts. Try again in 15 minutes.');}
    const r=await pool.query('SELECT * FROM users WHERE username=$1',[username]),u=r.rows[0];
    const valid=await verifyPassword(u?.password_hash||await dummy,b.password);

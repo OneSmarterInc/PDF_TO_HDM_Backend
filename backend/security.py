@@ -52,8 +52,8 @@ def password_verify(stored, value):
     finally:
         password_slots.release()
 def password_policy(value, username=''):
-    if not isinstance(value,str) or not 6 <= len(value) <= 128 or len(value.strip()) < 6:
-        raise ApiError(400, 'Use a password or passphrase of 6–128 characters.')
+    if not isinstance(value,str) or not 15 <= len(value) <= 128 or len(value.strip()) < 15:
+        raise ApiError(400, 'Use a password or passphrase of 15–128 characters.')
     if re.match(r'^(password|qwerty|letmein|123456|admin)', value, re.I) or len(set(value)) == 1 or len(username)>3 and username.lower() in value.lower():
         raise ApiError(400, 'Choose a less predictable password without your username.')
 def read_json(request, limit=16384):
@@ -126,7 +126,7 @@ def new_session(user):
     return token
 def session_response(data, token, max_age=28800):
     response=JsonResponse(data)
-    response.set_cookie(cookie_name,token,max_age=max_age,httponly=True,samesite='Strict',secure=settings.PRODUCTION,path='/')
+    response.set_cookie(cookie_name,token,max_age=max_age,httponly=True,samesite='None' if settings.PRODUCTION and os.getenv('CROSS_SITE_SESSION')=='1' else 'Strict',secure=settings.PRODUCTION,path='/')
     return response
 def rate_limit(key):
     return one("INSERT INTO login_limits(key,attempts) VALUES(%s,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN 1 ELSE login_limits.attempts+1 END,window_started=CASE WHEN login_limits.window_started<now()-interval '15 minutes' THEN now() ELSE login_limits.window_started END RETURNING attempts",[key])['attempts']
@@ -151,7 +151,7 @@ def auth(request, action):
             raise ApiError(400,'Enter a valid username and password.')
         with transaction.atomic():
             ip_count=rate_limit('ip:'+digest(client_ip(request) or ''))
-            user_count=rate_limit('user:'+digest(username))
+            user_count=rate_limit('user-ip:'+digest(username+':'+(client_ip(request) or '')))
         if ip_count>100 or user_count>10:
             audit(request,{'username':username},'login_failed','authentication',metadata={'reason':'rate_limited'})
             raise ApiError(429,'Too many attempts. Try again in 15 minutes.')
@@ -168,6 +168,7 @@ def auth(request, action):
             if not locked['active'] or locked['password_hash']!=user['password_hash']:
                 raise ApiError(401,'Invalid username or password.')
             query('DELETE FROM sessions WHERE token_hash=%s',[digest(request.COOKIES.get(cookie_name,''))])
+            query('DELETE FROM login_limits WHERE key=%s',['user-ip:'+digest(username+':'+(client_ip(request) or ''))])
             token=new_session(locked)
             audit(request,locked,'admin_login' if locked['role']=='admin' else 'user_login','authentication',locked['id'])
         return session_response({'user':safe_user(locked),'csrf':digest('csrf:'+token)},token)

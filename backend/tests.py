@@ -227,7 +227,8 @@ class DocumentContracts(SimpleTestCase):
             self.assertEqual(error.exception.status,400);query.assert_not_called()
 
     @override_settings(PRODUCTION=True)
-    def test_production_upload_queues_without_querying_api_preferences(self):
+    @patch.object(documents,'check_page_count')
+    def test_production_upload_queues_without_querying_api_preferences(self,check_pages):
         owner_id=uuid.uuid4()
         request=self.factory.post('/api/documents',b'%PDF-1.7',content_type='application/pdf')
         with patch.object(documents.worker,'call',return_value={'canProcess':False}) as calls, \
@@ -237,6 +238,7 @@ class DocumentContracts(SimpleTestCase):
              patch.object(documents,'audit'):
             response=documents.documents(request,{'id':owner_id})
         self.assertEqual(response.status_code,202)
+        check_pages.assert_called_once()
         self.assertEqual(calls.call_count,1)
         self.assertEqual(calls.call_args.args[0],'/jobs')
 
@@ -369,3 +371,47 @@ class ProcessingCorrectionContracts(SimpleTestCase):
             with patch.object(documents.transaction,'atomic',side_effect=nullcontext), patch.object(documents,'one',return_value=row), patch.object(documents.worker,'call',return_value={'active':True,'document':live}), patch.object(documents,'query') as write:
                 with self.assertRaises(security.ApiError) as error: documents.correct(request,owner,str(job_id))
                 self.assertEqual(error.exception.status,409);write.assert_not_called()
+
+class PortalControls(SimpleTestCase):
+    def test_page_limit_before_admission(self):
+        from io import BytesIO
+        import pypdfium2 as pdf
+        with pdf.PdfDocument.new() as doc:
+            for i in range(31):
+                doc.new_page(50,50).close()
+                if i>=29:
+                    buf=BytesIO()
+                    doc.save(buf)
+                    if i==29:
+                        documents.check_page_count(buf.getvalue())
+                    else:
+                        with self.assertRaisesMessage(security.ApiError,'30 pages'):
+                            documents.check_page_count(buf.getvalue())
+
+    @override_settings(PRODUCTION=True)
+    def test_external_api_denied_before_dispatch(self):
+        with patch.dict('os.environ',{'ALLOW_PERSONAL_AI_KEYS':'0'}),patch('backend.manual_ai.worker.call') as call:
+            for endpoint,data in [('connections',{'provider':'gemini','apiKey':'fake'}),('checks',{'method':'api'})]:
+                req=RequestFactory().post('/',data,content_type='application/json')
+                with self.assertRaises(security.ApiError) as exc:
+                    urls.manual_ai(req,{'id':uuid.uuid4()},endpoint)
+                self.assertEqual(exc.exception.status,403)
+            call.assert_not_called()
+
+    @override_settings(PRODUCTION=True)
+    def test_cross_site_requires_explicit_opt_in(self):
+        with patch.dict('os.environ',{'CROSS_SITE_SESSION':'1'}):
+            cookie=security.session_response({},'fake').cookies[security.cookie_name]
+            self.assertEqual(cookie['samesite'],'None')
+            self.assertTrue(cookie['secure'])
+
+    def test_preview_revalidates_owner_even_on_cache_hit(self):
+        actor={'id':uuid.uuid4()}
+        path=str(uuid.uuid4())+'/page-1.png'
+        with patch.object(documents,'one',return_value={'data':b'preview'}) as fetch:
+            first=documents.documents(RequestFactory().get('/'),actor,path)
+            cached=RequestFactory().get('/',HTTP_IF_NONE_MATCH=first['ETag'])
+            self.assertEqual(documents.documents(cached,actor,path).status_code,304)
+            fetch.return_value=None
+            with self.assertRaises(security.ApiError):
+                documents.documents(cached,actor,path)
