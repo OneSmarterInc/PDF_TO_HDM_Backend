@@ -72,7 +72,10 @@ export function createDocumentStore(pool,runtime){
    duration(profile,'resultUpdateMs',step);
    if(!updated.rowCount)throw new HttpError(409,'Document changed or was deleted. Reload before saving.');
    committedVersion=updated.rows[0].version;
+   // publishPreviews already stored these pages. Do not send each PNG to the database twice.
+   const storedPreviews=new Set(files.length?((await c.query("SELECT name FROM document_assets WHERE document_id=$1 AND name<>'input.pdf'",[job.id]))?.rows||[]).map(row=>row.name):[]);
    for(const name of files){
+    if(storedPreviews.has(name))continue;
     step=stamp(profile);
     const data=await fs.readFile(path.join(job.dir,name));
     duration(profile,'previewScratchReadMs',step);

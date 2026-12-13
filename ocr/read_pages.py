@@ -10,6 +10,9 @@ from engine_cache import get_engine
 if detail:
     from rapid_profile import attach
     imports_ms = (time.perf_counter()-script_start)*1000
+low_memory = None
+if os.getenv('OCR_LOW_MEMORY') == '1':
+    import low_memory
 folder=pathlib.Path(sys.argv[1])
 cv2.setNumThreads(1)
 threads = int(os.getenv('OCR_NEURAL_THREADS', min(4, max(1, (os.cpu_count() or 1) // 2))))
@@ -42,7 +45,8 @@ for page in pages:
         print(f"NEURAL_PAGE_READY:{page['number']}",flush=True)
         continue
     started = clock()
-    result,_=engine(str(image_path))
+    # Small hosts: same models and scale, detector memory bounded by band size.
+    result,_=low_memory.read_page(engine,image_path) if low_memory else engine(str(image_path))
     elapsed = (clock()-started)*1000
     timings['rapidPageInferenceMs'] += elapsed
     if detail and first_inference:

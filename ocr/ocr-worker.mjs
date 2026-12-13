@@ -53,6 +53,7 @@ import {traceStage,processingFailure} from './failure-diagnostics.mjs';
 import {initialPageEngines,trackPageEngine} from './engine-progress.mjs';
 import {PythonOcrPool} from './python-pool.mjs';
 import {ReaderCoordinator,parallelThreeReaderEnabled,selectPipelineMode,checkpointKey,providerLimits} from './reader-coordinator.mjs';
+import {lowMemoryEnabled,createStageGate,STAGE} from './stage-gate.mjs';
 
 
 
@@ -85,6 +86,10 @@ if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
   throw Error('OCR_JOB_CONCURRENCY must be an integer between 1 and 8');
 }
 const modelParallelism = modelMode === 'independent' ? 2 : 1;
+// Small hosts (about 1 GB): one OCR stage at a time, and no idle model processes.
+const lowMemory = lowMemoryEnabled();
+const reserveStage = lowMemory ? createStageGate() : null;
+const tesseractOptions = {cachePath: path.join(root, 'models'), cacheMethod: 'readOnly', langPath: path.join(root, 'models'), gzip: false};
 const parallelThreeReaders = parallelThreeReaderEnabled();
 const sequentialFieldsRequested = fieldSequenceEnabled(process.env);
 const streamApiVerification = (process.env.OCR_STREAM_API_VERIFICATION ?? (requireApi ? '1' : '0')) === '1';
@@ -100,7 +105,7 @@ const pageRequestQueueSlot = process.env.OCR_PAGE_FIRST !== '0';
 const apiLimit = createInferenceLimiter(apiParallelism, (concurrency - 1) * apiParallelism + (pageRequestQueueSlot?concurrency:0), apiMinInterval);
 const perProviderLimits=providerLimits(process.env,apiLimit,concurrency,apiParallelism);
 const readerPreferences = createReaderPreferences(pool, process.env, {limit:apiLimit,geminiPacing});
-const fieldProcesses = Number(process.env.OCR_FIELD_PROCESSES ?? (concurrency > 1 ? 1 : 2));
+const fieldProcesses = lowMemory ? 1 : Number(process.env.OCR_FIELD_PROCESSES ?? (concurrency > 1 ? 1 : 2));
 if (![1, 2].includes(fieldProcesses)) throw Error('OCR_FIELD_PROCESSES must be 1 or 2');
 const tuningThreads = process.env.OCR_NEURAL_THREADS !== undefined || concurrency > 1;
 const neuralThreads = Number(process.env.OCR_NEURAL_THREADS ??
@@ -112,6 +117,7 @@ const pythonEnv = {...process.env};
 // Page OCR and crop OCR run together. Do not let each OpenCV operation
 // create a machine-sized thread pool on top of their inference threads.
 pythonEnv.OCR_LIMIT_OPENCV_THREADS??='1';
+if (lowMemory) pythonEnv.MALLOC_ARENA_MAX??='2'; // Fewer glibc arenas: less memory kept after each page.
 if (!profiling || origin !== 'http://127.0.0.1:4318') delete pythonEnv.OCR_PROFILE_DETAIL;
 if (tuningThreads) pythonEnv.OCR_NEURAL_THREADS = String(neuralThreads);
 if (concurrency > 1) pythonEnv.OCR_LIMIT_OPENCV_THREADS = '1';
@@ -126,7 +132,8 @@ if (qaThreadProfile) {
   else delete pythonEnv.OCR_NEURAL_THREADS;
 }
 const slots = Array.from({length: concurrency}, () => ({worker: null, running: null}));
-const persistentPython = process.env.OCR_PERSISTENT_WORKERS !== '0';
+// A persistent worker keeps 150 to 350 MB while idle. Model load takes about 0.1 s.
+const persistentPython = !lowMemory && process.env.OCR_PERSISTENT_WORKERS !== '0';
 function runPython(slot,file,args,options) {
   const role=file===path.join(ocrDir,'read_pages.py')?'page':file===path.join(ocrDir,'verify_regions.py')?'crop':null;
   if(!persistentPython||!role)return run(python,[file,...args],{env:pythonEnv,...options});
@@ -189,8 +196,16 @@ function childTimings(profile, stdout) {
   } catch { /* A missing diagnostic cannot fail extraction. */ }
 }
 
+// Keep what the pipeline reads from a Tesseract page (text, confidence, blocks to words).
+// Drop per-character detail: it is most of the object and nothing reads it.
+function slimPageData(data){
+  for(const block of data?.blocks||[])for(const paragraph of block.paragraphs||[])for(const line of paragraph.lines||[])
+    for(const word of line.words||[]){delete word.symbols;delete word.choices;}
+  return data;
+}
+
 async function processDocument(slot, job, profile) {
-    let fieldWorker;
+    let fieldWorker,cropWorkerStarting;
     const signal = slot.controller.signal;
     const processingBegan = now();
     let step = now();
@@ -225,6 +240,16 @@ async function processDocument(slot, job, profile) {
       const worker=slot.worker;slot.worker=null;
       await worker?.terminate().catch(()=>{});
     };
+    // Low memory: one stage at a time. Field checks for a page that is read enter
+    // before the next page read; the RapidOCR page pass enters last.
+    const stageTurns=new Set();
+    const takeTurn=priority=>{
+      if(!reserveStage)return null;
+      const turn=reserveStage(signal,priority);stageTurns.add(turn);return turn;
+    };
+    const earlyTurns=new Map();
+    const shortWait=promise=>abortable(Promise.race([promise,new Promise(resolve=>setTimeout(resolve,1500))]),signal);
+    const endTurn=turn=>{if(turn){turn.release();stageTurns.delete(turn);}};
     let failureStage='setup';
     const runJob=(file,args,options)=>traceStage(failureStage,()=>file===python?runPython(slot,args[0],args.slice(1),{...options,signal}):run(file,args,{env:pythonEnv,...options,signal}),options.timeout);
 
@@ -323,7 +348,17 @@ async function processDocument(slot, job, profile) {
       const tessReady = new Map(pages.map(page => [page.number,Promise.withResolvers()]));
       for (const gate of [...neuralReady.values(),...tessReady.values()]) void gate.promise.catch(()=>{});
       for (const page of pages) if(embeddedCoverage.has(page.number)||isClaimInstructionPage(page.embeddedText)) neuralReady.get(page.number).resolve();
-      let neuralTask = trackPageEngine(job.pageEngines,'rapidocr',()=>{
+      // Low memory: the field checks tell the page reader when a page's fields are queued.
+      const locateSettled=new Map(pages.map(page=>[page.number,Promise.withResolvers()]));
+      const settleLocate=number=>locateSettled.get(number)?.resolve();
+      const tesseractAsked=Promise.withResolvers();
+      let rapidTurn=null;
+      let neuralTask = trackPageEngine(job.pageEngines,'rapidocr',async()=>{
+        if(lowMemory){
+          await abortable(tesseractAsked.promise,signal); // Tesseract pages enter first.
+          rapidTurn=takeTurn(STAGE.rapid);
+          await rapidTurn.ready;
+        }
         const operation=runPython(slot,path.join(ocrDir,'read_pages.py'),[job.dir,...neuralPages.map(page=>String(page.number))],{
           signal,timeout:pageOcrTimeoutMs(neuralPages.length),windowsHide:true,maxBuffer:1024*1024,
         });
@@ -342,7 +377,7 @@ async function processDocument(slot, job, profile) {
           // supports readers without streaming events without hiding failures.
           for(const page of neuralPages)neuralReady.get(page.number).resolve();
           return result;
-        });
+        }).finally(()=>endTurn(rapidTurn));
       },{skip:!neuralPages.length,signal});
 
       if(coordinator){
@@ -368,13 +403,21 @@ async function processDocument(slot, job, profile) {
         profile.tesseractInitMs = 0;
       }
       let tesseractTask=trackPageEngine(job.pageEngines,'tesseract',()=>traceStage('page_ocr',async()=>{
-
+      let tesseractTurn=null;
+      try{
+      if(lowMemory&&fieldSequence&&pages.length&&(embeddedCoverage.has(pages[0].number)||pages[0].layoutTokens?.length)){
+        // A searchable first page needs no reader to find its fields. Let its field checks ask first.
+        await shortWait(locateSettled.get(pages[0].number).promise);
+      }
+      tesseractTurn=takeTurn(STAGE.tesseract);
+      tesseractAsked.resolve();
+      await tesseractTurn?.ready;
+      const ensurePageWorker=async()=>{
       if (!slot.worker) {
         const initStarted = now();
         signal.throwIfAborted();
         const initializedWorker = await createWorker('eng', 1, {
-          cachePath: path.join(root, 'models'), cacheMethod: 'readOnly',
-          langPath: path.join(root, 'models'), gzip: false, logger: info => {
+          ...tesseractOptions, logger: info => {
             if (slot.document && info.status === 'recognizing text') {
               slot.document.pageProgress = Math.round(info.progress * 100);
               const engine=slot.document.pageEngines?.tesseract;
@@ -391,11 +434,18 @@ async function processDocument(slot, job, profile) {
         record(profile, 'tesseractInitMs', initStarted);
         signal.throwIfAborted();
       }
+      };
+      await ensurePageWorker();
 
       const results=[];
 
       for(const page of pages) {
         tesseractSignal.throwIfAborted();
+        if(lowMemory&&!tesseractTurn){
+          tesseractTurn=takeTurn(STAGE.tesseract);
+          await tesseractTurn.ready;
+          await ensurePageWorker();
+        }
 
         job.pageProgress=0;
         Object.assign(job.pageEngines.tesseract,{page:page.number,total:pages.length,percent:0});
@@ -406,18 +456,33 @@ async function processDocument(slot, job, profile) {
 
         const {data} = await recognize(path.join(job.dir,`page-${page.number}.png`),'tesseractPage');
 
-        results.push(data);
+        if(!lowMemory)results.push(data);
         if(!fieldSequence){
           job.previewPages.push(tesseractPreview(data,page));
           job.previewRevision++;
           if(profile&&profile.firstResultsAtMs===undefined)profile.firstResultsAtMs=Date.now();
         }
-        tessReady.get(page.number).resolve(data);
-
+        tessReady.get(page.number).resolve(lowMemory?slimPageData(data):data);
+        // Give this page's field checks a moment to ask for their turn.
+        if(lowMemory&&fieldSequence)await shortWait(locateSettled.get(page.number).promise);
+        if(lowMemory&&page!==pages.at(-1)){
+          // If field checks wait, free the page worker (about 300 MB) and let
+          // them run before the next page.
+          if(reserveStage.waiting(STAGE.crop)){
+            const pageWorker=slot.worker;slot.worker=null;
+            await pageWorker?.terminate().catch(()=>{});
+            endTurn(tesseractTurn);tesseractTurn=null;
+          }
+        }
       }
-
+      if(lowMemory){
+        // The WASM heap grows to about 300 MB for a full page and never shrinks.
+        // Free it before RapidOCR starts. Crop reads use a new, small worker.
+        const pageWorker=slot.worker;slot.worker=null;
+        await pageWorker?.terminate().catch(()=>{});
+      }
       return results;
-
+      }finally{tesseractAsked.resolve();endTurn(tesseractTurn);}
       }),{signal});
 
       if(coordinator){
@@ -475,7 +540,11 @@ async function processDocument(slot, job, profile) {
                 const tokens=JSON.parse(await fs.readFile(path.join(job.dir,`neural-${page.number}.json`),'utf8'));
                 return locatePriorityFields(page,tokens,page.embeddedText||tokens.map(t=>t.text).join('\n'),{allFields:true});
               }),
-              tessReady.get(page.number).promise.then(data=>locatePriorityFields(page,tesseractLayoutTokens(data),data?.text,{allFields:true})),
+              tessReady.get(page.number).promise.then(data=>{
+                const located=locatePriorityFields(page,tesseractLayoutTokens(data),data?.text,{allFields:true});
+                if(!located)settleLocate(page.number); // Tesseract cannot place this page: nothing to wait for.
+                return located;
+              }),
             ].map(p=>p.then(value=>{if(!value)throw Error('Layout not ready');return value;}));
             early=await abortable(Promise.any(candidates).catch(()=>null),readySignal);
           }
@@ -483,12 +552,14 @@ async function processDocument(slot, job, profile) {
             locatedPages.set(page.number,early);
             for(const field of early.fields)field.earlyLocated=true;
             // Dedicated crop worker avoids queuing behind full-page Tesseract.
-            fieldWorker??=await createWorker('eng',1,{cachePath:path.join(root,'models'),cacheMethod:'readOnly',langPath:path.join(root,'models'),gzip:false});
+            fieldWorker??=await createWorker('eng',1,tesseractOptions);
             job.pages.push(early);job.previewRevision++;
             const fields=early.fields.map((f,index)=>({page:page.number,index,label:f.label,bbox:f.bbox,rapidSingleLine:rapidSingleLineField(early,f),...(twoReaders?{localSequence:true}:{ovis:'single'}),parallelReaders:true,waitForComparison:true}));
             pending.push(...fields);coordinator?.register(fields);job.verifyTotal=pending.length;
             job.processingPhase='verifying';
             const finished=Promise.withResolvers();earlyBatches.set(page.number,finished);
+            if(lowMemory&&fields.length)earlyTurns.set(page.number,takeTurn(STAGE.crop));
+            settleLocate(page.number);
             yield fields;
             // The generator can be prefetched: wait for publication before
             // merging later layout evidence into the same stable field indexes.
@@ -500,6 +571,7 @@ async function processDocument(slot, job, profile) {
           }
         }
         // Finish all available field queues before joining full-page coverage.
+        settleLocate(page.number);
         if(locate)continue;
         const [,pageData]=await abortable(Promise.all([neuralReady.get(page.number).promise,tessReady.get(page.number).promise]),readySignal);
         let data=pageData;
@@ -712,6 +784,8 @@ async function processDocument(slot, job, profile) {
           if(!fieldWorker)await tesseractTask;
           sequenceEvent('tesseract_started',reading);
           if(coordinator&&tesseractFailed&&!fieldWorker)throw Error('Tesseract page reader unavailable');
+          // Low memory: the page worker was closed after the page pass.
+          if(lowMemory&&!fieldWorker&&!slot.worker)fieldWorker=await (cropWorkerStarting??=createWorker('eng',1,tesseractOptions));
           const cropWorker=fieldWorker||slot.worker;
           const page = job.pages.find(p=>p.number===reading.page);
           const field = page?.fields[reading.index];
@@ -771,6 +845,10 @@ async function processDocument(slot, job, profile) {
         try {
           await stream(streaming ? preparePages : batches, parallelism, async (fields, emit, pageSignal) => {
             const produce=async()=>{
+            const cropTurn=earlyTurns.get(fields[0].page)??takeTurn(STAGE.crop);
+            earlyTurns.delete(fields[0].page);
+            try{
+            await cropTurn?.ready;
             sequenceWindow=fieldSequence?new OrderedFieldWindow(fields):null;
             for(const field of fields){
               if(!job.pages.find(p=>p.number===field.page).fields[field.index].recheckEarlyField)continue;
@@ -857,6 +935,7 @@ async function processDocument(slot, job, profile) {
               reading.page !== streamed[index][0] || reading.index !== streamed[index][1])) {
               throw Error('Incomplete field verification stream');
             }
+            }finally{endTurn(cropTurn);}
             };
             try{
               if(coordinator)await coordinator.run('rapidocr',produce);
@@ -983,6 +1062,8 @@ async function processDocument(slot, job, profile) {
       }
 
     } finally {
+      for(const turn of [...stageTurns])endTurn(turn);
+      if(cropWorkerStarting&&!fieldWorker)fieldWorker=await cropWorkerStarting.catch(()=>null);
       await fieldWorker?.terminate().catch(()=>{});
 
       if (signal.aborted || job.status === 'error') await releaseEngine(slot);

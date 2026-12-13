@@ -115,3 +115,15 @@ test('can corroborate an adjustment code against the separate printed glossary',
  assert.equal(pages[0].fields[0].value,'CO253');
  assert.equal(normalizeReading('Adjustment code','C0253'),'CO253');
 });
+test('finds stacked adjustment rows when the code has small OCR noise',()=>{
+ const token=(text,x0,y0,x1,y1)=>({text,confidence:95,bbox:{x0,y0,x1,y1}});
+ const tokens=[token('22.40',1416,746,1488,770),token('CO45.',1483,736,1561,756),token('88.01',1815,739,1881,759),
+  token('C8253',1480,755,1575,776),token('1.79',1820,759,1879,779),token('99214',667,745,747,768),
+  token('GLOSSARY: GROUP, REASON, MOA, REMARK AND REMARK CODES',127,971,1043,995)];
+ const page={number:2,type:'Payment explanation',text:'REMITTANCE CLAIM TOTALS',width:2448,height:3168};
+ const result=extractAccurate(tokens,{blocks:[],text:''},page);
+ const adjustments=result.fields.filter(field=>/^Adjustment \d$/.test(field.group));
+ assert.deepEqual(adjustments.map(field=>[field.group,field.label]),
+  [['Adjustment 1','Adjustment code'],['Adjustment 1','Adjustment amount'],['Adjustment 2','Adjustment code'],['Adjustment 2','Adjustment amount']]);
+ assert.equal(result.fields.some(field=>field.label==='Adjustment code'&&/99214/.test(field.rawValue||'')),false);
+});

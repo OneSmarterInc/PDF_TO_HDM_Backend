@@ -387,8 +387,20 @@ export function extractAccurate(neural,tesseract,page,selectReading=chooseReadin
         else take('Check amount',checkValue,'Statement totals');
       }
     }
-    const codes=body.filter(t=>/^(CO|PR|OA|PI)-?\d{1,3}$/.test(t.text.trim()));
-    codes.forEach((t,i)=>{take('Adjustment code',t,`Adjustment ${i+1}`);take('Adjustment amount',nextOnRow(t,v=>/^-?\d+\.\d{2}$/.test(v.text.trim())),`Adjustment ${i+1}`);});
+    // Adjustment codes are small, stacked text. Accept the OCR noise that the value check
+    // already corrects (C0 for CO, a final period or comma). A row directly below a code,
+    // in the same column and with an amount, keeps its place for review when its code is misread.
+    const amountOnRow=t=>nextOnRow(t,v=>/^-?\d+\.\d{2}$/.test(v.text.trim()));
+    const codes=body.filter(t=>/^(CO|C0|PR|OA|PI)-?\d{1,3}[.,]?$/.test(t.text.trim()));
+    for(let added=true;added;){
+      added=false;
+      for(const t of body){
+        if(codes.includes(t)||!/^[A-Z][A-Z0-9]-?\d{1,3}[.,]?$/.test(t.text.trim())||!amountOnRow(t))continue;
+        if(codes.some(c=>Math.abs(c.bbox.x0-t.bbox.x0)<page.width*.006&&t.bbox.y0>c.bbox.y0&&t.bbox.y0-c.bbox.y1<page.height*.012)){codes.push(t);added=true;}
+      }
+    }
+    codes.sort((a,b)=>body.indexOf(a)-body.indexOf(b));
+    codes.forEach((t,i)=>{take('Adjustment code',t,`Adjustment ${i+1}`);take('Adjustment amount',amountOnRow(t),`Adjustment ${i+1}`);});
     const patient=body.find(t=>/^NAME/i.test(t.text));
     const totals=body.find(t=>/CLAIM\s*TOTALS/i.test(t.text));
     if(patient&&totals){

@@ -51,6 +51,15 @@
       "AllowedPattern": "[1-8]",
       "Description": "Simultaneous OCR jobs in one task. Validate latency and memory at the chosen task size."
     },
+    "OcrLowMemory": {
+      "Type": "String",
+      "Default": "0",
+      "AllowedValues": [
+        "0",
+        "1"
+      ],
+      "Description": "Set 1 for a task with about 1 GiB of memory. Runs one OCR stage at a time. See docs/low-memory-mode.md."
+    },
     "OcrProfile": {
       "Type": "String",
       "Default": "0",
@@ -476,6 +485,12 @@
                 "Name": "OCR_JOB_CONCURRENCY",
                 "Value": {
                   "Ref": "OcrJobConcurrency"
+                }
+              },
+              {
+                "Name": "OCR_LOW_MEMORY",
+                "Value": {
+                  "Ref": "OcrLowMemory"
                 }
               },
               {

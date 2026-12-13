@@ -14,6 +14,13 @@ os.environ.setdefault('OCR_WORKER_TOKEN',secrets.token_hex(32))
 os.environ.setdefault('OCR_WORKER_PORT',str(int(os.getenv('PORT','4317'))+2))
 os.environ.setdefault('PYTHON_PATH',sys.executable)
 os.environ.setdefault('DJANGO_SETTINGS_MODULE','backend.settings')
+if os.getenv('OCR_LOW_MEMORY')=='1' and os.name=='posix' and 'MALLOC_ARENA_MAX' not in os.environ and __name__=='__main__':
+    # glibc reads this at process start. Fewer arenas keep the 12 API threads from holding freed memory.
+    os.environ['MALLOC_ARENA_MAX']='2'
+    os.execv(sys.executable,[sys.executable,*sys.argv])
+if os.getenv('OCR_LOW_MEMORY')=='1' and 'max-old-space-size' not in os.getenv('NODE_OPTIONS',''):
+    # Small hosts: make the OCR worker collect garbage early. Its JavaScript heap stays below 128 MB.
+    os.environ['NODE_OPTIONS']=(os.getenv('NODE_OPTIONS','')+' --max-old-space-size=128').strip()
 
 def main():
     from backend.wsgi import application

@@ -49,7 +49,10 @@ def get_engine(role, **settings):
     # Page/crop processes share the task's CPU allocation. ONNX must not create
     # a host-sized thread pool when a requested count exceeds container limits.
     lanes = max(1, int(os.getenv('OCR_JOB_CONCURRENCY', '1')))
-    budget = max(1, cpu_budget() // (2 * lanes))
+    # Page and crop OCR normally overlap, so each takes half of the CPU budget.
+    # With OCR_LOW_MEMORY=1 the worker runs one OCR stage at a time.
+    sharing = 1 if os.getenv('OCR_LOW_MEMORY') == '1' else 2
+    budget = max(1, cpu_budget() // (sharing * lanes))
     settings['intra_op_num_threads'] = max(1, min(settings.get('intra_op_num_threads', budget), budget))
     settings['inter_op_num_threads'] = 1
     key = (role, tuple(sorted(settings.items())))

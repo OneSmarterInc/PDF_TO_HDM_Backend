@@ -15,6 +15,7 @@ import pypdfium2 as pdfium
 from PIL import Image
 
 from engine_cache import get_engine
+import low_memory
 from crop_evidence import optional_cell_blank
 from crop_layout import single_line_crop
 from field_sequence import wait_for_comparison
@@ -29,8 +30,12 @@ if os.getenv('OCR_LIMIT_OPENCV_THREADS', '1') == '1':
 neural_threads = os.getenv('OCR_NEURAL_THREADS')
 clock = time.perf_counter
 started = clock()
+# By default the detector enlarges each crop until its short side is 736 px.
+# A two-line cell then costs 2 to 2.5 MP (about 600 MB). The page is already
+# rendered at twice the OCR size, so small hosts use a 384 px short side.
+crop_settings=low_memory.crop_detector_settings()
 engine, reused=get_engine('crop', intra_op_num_threads=min(2,int(neural_threads or '2')),
-                inter_op_num_threads=1)
+                inter_op_num_threads=1, **crop_settings)
 timings = dict(rapidCropInitMs=(clock()-started)*1000, cropRasterMs=0, cropPrepareMs=0,
                rapidCropInferenceMs=0, rapidCropCalls=0, cropEncodeAndWriteMs=0, ovisImagePrepareMs=0)
 timings['rapidCropReuseCalls'] = int(reused)
@@ -68,18 +73,25 @@ def emit_ovis_batch():
     timings['ovisImagePrepareMs'] += (clock()-started)*1000
 
 def render_crop_page(pdf, number, angle):
+    # One grayscale array per enlarged page. The values equal the previous
+    # per-crop BGR-to-gray conversion, without the PIL, RGB and BGR page copies
+    # (about 450 MB at 6600 px).
     with closing(pdf[number-1]) as page:
         width, height = page.get_size()
         with closing(page.render(scale=min(8.0,6600/max(width,height)))) as bitmap:
-            with bitmap.to_pil() as image:
-                rendered = image.convert('RGB')
-    with rendered:
-        if angle:
-            with rendered.rotate(angle,resample=Image.Resampling.BICUBIC,expand=False,fillcolor='white') as rotated:
-                pixels = np.array(rotated)
-        else:
-            pixels = np.array(rendered)
-    return cv2.cvtColor(pixels,cv2.COLOR_RGB2BGR), width, height
+            pixels = bitmap.to_numpy()
+            if pixels.ndim != 3 or pixels.shape[2] not in (3, 4):
+                raise ValueError('Unexpected page bitmap format')
+            code = cv2.COLOR_BGRA2GRAY if pixels.shape[2] == 4 else cv2.COLOR_BGR2GRAY
+            if angle:
+                # Channels rotate independently, so the order does not matter.
+                with Image.fromarray(pixels[:, :, :3]) as rendered:
+                    with rendered.rotate(angle,resample=Image.Resampling.BICUBIC,expand=False,fillcolor='white') as rotated:
+                        gray = cv2.cvtColor(np.asarray(rotated),cv2.COLOR_BGR2GRAY)
+            else:
+                gray = cv2.cvtColor(pixels,code)
+            del pixels
+    return gray, width, height
 
 pdf=pdfium.PdfDocument(folder/'input.pdf')
 
@@ -110,7 +122,7 @@ for job in jobs:
 
     if crop.size==0:continue
 
-    gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+    gray=crop  # The cached page is already grayscale.
 
     original_gray=gray.copy()
     crop_file=f"zoom-{number}-{job['index']}.png"
