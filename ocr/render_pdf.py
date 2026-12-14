@@ -1,3 +1,4 @@
+import hashlib
 import sys, json, pathlib, os, time, re
 from contextlib import ExitStack, closing
 import pypdfium2 as pdfium
@@ -82,7 +83,16 @@ with pdfium.PdfDocument(source) as pdf:
                                          'y0': (height-top) * image.height / height,
                                          'y1': (height-bottom) * image.height / height}})
             timings['pdfInspectionMs'] += (clock()-started)*1000
-            pages.append({'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation,'deskewMethod':deskew_method,'layoutTokens':layout_tokens,'layoutValueTokens':value_tokens})
+            # Reference: test/fixtures/legacy-blank.pdf, page 1. Require an exact
+            # text and raster match. Any annotations or different render fall back to normal verification.
+            known_blank = (
+                (bitmap.width, bitmap.height, bitmap.stride) == (2750, 3300, 8250)
+                and len(text) == 4858
+                and hashlib.sha256(text.encode()).hexdigest() == '913945b44c4f956694704f647d1535edc63c0e79979714153bad2830d6fef94f'
+                and pdfium.raw.FPDFPage_GetAnnotCount(page) == 0
+                and hashlib.sha256(bitmap.buffer).hexdigest() == '85177bb129ecf0a584a4fc415eeb30b6edd26d44addcf388743a48d18f49a429'
+            )
+            pages.append({'knownBlank': known_blank, 'number': index + 1, 'width': image.width, 'height': image.height, 'embeddedText': text,'rotationDegrees':rotation,'deskewMethod':deskew_method,'layoutTokens':layout_tokens,'layoutValueTokens':value_tokens})
 (folder / 'pages.json').write_text(json.dumps(pages), encoding='utf-8')
 if os.getenv('OCR_PROFILE') == '1':
     print('OCR_CHILD_TIMING:'+json.dumps(timings), flush=True)

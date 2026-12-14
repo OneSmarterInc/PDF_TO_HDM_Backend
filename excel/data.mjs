@@ -85,6 +85,8 @@ export function buildExportData(doc) {
   if(adjustments.length)result.splice(3,0,{name:'Adjustments',headers:['Source page','Adjustment','Code','Amount (USD)'],rows:adjustments,note:''});
   const explanations=pages.filter(p=>p.explanations).flatMap(p=>p.explanations.split('\n').filter(Boolean).map(line=>[p.number,line]));
   if(explanations.length)result.push({name:'Payment explanations',headers:['Source page','Explanation (OCR)'],rows:explanations,note:''});
+  const details=pages.flatMap(p=>(p.details||[]).map(d=>[p.number,d.label,d.value,d.source]));
+  if(details.length)result.push({name:'Additional details',headers:['Page','Detail','Reading','Source'],rows:details,note:''});
   const claims=result[0];
   const keep=claims.headers.map((h,i)=>i).filter(i=>i<6||claims.rows.some(row=>row[i]!==null&&row[i]!==''));
   claims.headers=keep.map(i=>claims.headers[i].replace(' (raw)','').replace(', raw',', as read'));
@@ -124,6 +126,7 @@ export function buildReadableExportData(doc) {
       }
       rows.push([context + field.label, value]);
     }
+    for(const d of page.details||[])rows.push([d.label+' ('+d.source+')',d.value]);
     if (page.explanations) {
       rows.push(['Payment explanations', page.explanations]);
     }

@@ -254,7 +254,7 @@ export function applyVerification(pages,readings,{compareOvis=false,twoReaders=f
   }
 }
 
-function templateTransform(tokens,page){
+export function templateTransform(tokens,page){
   if(page.type!=='Professional claim')return box=>box;
   // Anchor to printed field headings, not the page margin. Unsupported forms are withheld.
   if(formVersion(page)!=='02/12')return null;
