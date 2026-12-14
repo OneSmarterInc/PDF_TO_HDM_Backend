@@ -115,7 +115,28 @@ def accounts(request,actor,route):
         if request.method=='GET' and not match[2]:
             user=one('SELECT * FROM users WHERE id=%s',[user_id])
             if not user: raise ApiError(404,'User not found.')
-            return JsonResponse({'user':safe_user(user)})
+            count=one('SELECT count(*) AS n FROM documents WHERE owner_id=%s',[user_id])['n']
+            return JsonResponse({'user':safe_user(user),'documentCount':count})
+        if request.method=='DELETE' and not match[2]:
+            if actor['id']==user_id:
+                raise ApiError(409,'You cannot delete your own account.')
+            with transaction.atomic():
+                # Serialize with role changes. The row lock also excludes new document owners.
+                query('SELECT pg_advisory_xact_lock(4317003)')
+                target=one('SELECT role,active FROM users WHERE id=%s FOR UPDATE',[user_id])
+                if not target:
+                    raise ApiError(404,'User not found.')
+                if target['role']=='admin' and target['active'] and not one(
+                        "SELECT id FROM users WHERE active AND role='admin' AND id<>%s LIMIT 1",[user_id]):
+                    raise ApiError(409,'Keep at least one active administrator.')
+                if not one("SELECT id FROM users WHERE id=%s AND active AND role='admin' AND NOT must_change_password",
+                           [actor['id']]):
+                    raise ApiError(403,'Administrator access required.')
+                if one('SELECT id FROM documents WHERE owner_id=%s LIMIT 1',[user_id]):
+                    raise ApiError(409,'This user owns documents. Deactivate the account to retain them.')
+                query('DELETE FROM users WHERE id=%s',[user_id])
+                audit(request,actor,'user_deleted','users',user_id,target)
+            return JsonResponse({'ok':True})
         if request.method=='PATCH' and not match[2]:
             body=account_input(read_json(request))
             with transaction.atomic():
