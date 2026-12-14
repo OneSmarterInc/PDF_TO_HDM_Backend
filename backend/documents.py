@@ -67,8 +67,37 @@ def list_documents(request, owner_id):
         filters.append('batch_id IS NOT NULL')
 
     where = ' AND '.join(filters)
-    rows = query(f'''SELECT id, name, status, created_at, batch_id FROM documents
-                     WHERE {where} ORDER BY {order} LIMIT %s OFFSET %s''', [*params, size, offset])
+    # Page the document list first. Match its ICNs against the owner's entire
+    # index, including other pages of the same PDF and filtered-out files.
+    rows = query(f'''WITH visible AS (
+                         SELECT id, owner_id, name, status, created_at, batch_id FROM documents
+                         WHERE {where} ORDER BY {order} LIMIT %s OFFSET %s
+                     ), codes AS (
+                         SELECT i.owner_id, i.document_id, i.icn, bool_or(i.confirmed) AS confirmed,
+                                array_agg(DISTINCT i.page_number ORDER BY i.page_number) AS pages
+                         FROM visible v JOIN document_icns i ON i.document_id=v.id AND i.owner_id=v.owner_id
+                         GROUP BY i.owner_id, i.document_id, i.icn
+                     ), repeats AS (
+                         SELECT i.owner_id, i.icn, count(*) FILTER (WHERE i.confirmed)>=2 AS confirmed
+                         FROM document_icns i JOIN (SELECT DISTINCT owner_id, icn FROM codes) c
+                           ON i.owner_id=c.owner_id AND i.icn=c.icn
+                         GROUP BY i.owner_id, i.icn HAVING count(*)>=2
+                     ), badges AS (
+                         SELECT c.document_id,
+                                jsonb_agg(jsonb_build_object('code',c.icn,'pages',c.pages,
+                                    'confirmed',c.confirmed,'duplicate',r.icn IS NOT NULL)
+                                    ORDER BY c.pages[1], c.icn) AS icns,
+                                CASE WHEN count(r.icn)=0 THEN NULL
+                                     WHEN bool_or(c.confirmed AND r.confirmed)
+                                THEN 'confirmed' ELSE 'possible' END AS duplicate_icn
+                         FROM codes c LEFT JOIN repeats r ON c.owner_id=r.owner_id AND c.icn=r.icn
+                         GROUP BY c.document_id
+                     )
+                     SELECT id, name, status, created_at, batch_id, duplicate_icn, icns
+                     FROM visible LEFT JOIN badges ON document_id=id ORDER BY {order}''',
+                 [*params, size, offset])
+    for row in rows:
+        row['icns'] = decoded(row['icns']) or []
     total = one(f'SELECT count(*) FROM documents WHERE {where}', params)['count']
     return JsonResponse({'rows': rows, 'total': total, 'page': page, 'size': size})
 

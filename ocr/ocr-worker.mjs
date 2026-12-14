@@ -45,6 +45,7 @@ import {abortable} from './cancellation.mjs';
 
 import {serialConsumer,streamFieldPages,streamReadyFieldPages} from './pipeline.mjs';
 
+import {formVersion} from '../excel/data.mjs';
 import {observe,glossaryBoxes} from './observations.mjs';
 import {verifyDocument} from './auto-verify.mjs';
 import {createInferenceLimiter,ovisDeployment,ovisReady} from './ovis-ocr.mjs';
@@ -906,7 +907,19 @@ async function processDocument(slot, job, profile) {
             const batchSignal = AbortSignal.any([signal, pageSignal]);
             if(fieldSequence)await Promise.all(fields.map(field=>fs.rm(path.join(job.dir,fieldCompletionGate(field)),{force:true})));
             const cropTimeout=fieldSequence?Math.max(120000,fields.length*600000):Math.max(120000,fields.length*5000);
-            await fs.writeFile(input, JSON.stringify(fields), {signal:batchSignal});
+            const mapped=job.pages.find(p=>p.number===page);
+            const layout=mapped?.type==='Professional claim'?(formVersion(mapped)==='08/05'?'legacy':'professional'):
+              mapped?.type==='Hospital claim'?'hospital':mapped?.type==='Payment explanation'?'payment':null;
+            await fs.writeFile(input, JSON.stringify(fields.map(f=>{
+              const b=f.bbox;
+              const overlapsAbove=layout==='payment'&&f.label==='Adjustment amount'&&mapped.fields.some(other=>{
+                const a=other.bbox;
+                return other.label===f.label&&a&&a.y0<b.y0&&a.y1>b.y0&&a.x0<b.x1&&a.x1>b.x0;
+              });
+              const sharedProcedure=layout==='hospital'&&['CPT / HCPCS','Modifiers'].includes(f.label)&&
+                /^\d{5}[A-Z]{2}$/.test(mapped.fields[f.index]?.rawValue?.trim()??'');
+              return {...f,layout,overlapsAbove,sharedProcedure};
+            })), {signal:batchSignal});
             const cropProcessStarted = now();
             const verification = runPython(slot, path.join(ocrDir,'verify_regions.py'),[job.dir,input,output], {
               env:pythonEnv, signal:batchSignal, timeout:cropTimeout, windowsHide:true, maxBuffer:32*1024*1024,

@@ -117,6 +117,17 @@ for job in jobs:
 
     x0,y0,x1,y1=[int(round(b[k]*(width/original['width'] if k.startswith('x') else height/original['height']))) for k in ['x0','y0','x1','y1']]
 
+    adjusted = None
+    if job.get('layout'):
+        from crop_bounds import refine_box
+        rect=(x0,y0,x1,y1)
+        refined=refine_box(image,rect,job['label'],job['layout'],job.get('overlapsAbove',False),
+                           job.get('sharedProcedure',False))
+        if refined != rect:
+            x0,y0,x1,y1=refined
+            adjusted={'x0':x0*original['width']/width,'x1':x1*original['width']/width,
+                      'y0':y0*original['height']/height,'y1':y1*original['height']/height}
+
     crop=image[max(0,y0):min(height,y1),max(0,x0):min(width,x1)].copy()
     del image
 
@@ -253,6 +264,8 @@ for job in jobs:
         previous_variant=variant
 
     reading = tess_crop if job.get('parallelReaders') else prepare_tesseract_crop()
+    if adjusted:
+        reading['cropBounds']=adjusted
     reading.update(**variants[1],variants=variants)
     out.append(reading)
 

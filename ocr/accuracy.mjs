@@ -123,6 +123,8 @@ export function canSkipFieldCloseup(field) {
     normalizeReading(field.label, reading.text) === field.value);
 }
 export function applyThreeReaderComparison(field, reading, documentId, page, index, modelReaderName, {twoReaders=false}={}){
+  // Show exactly the source pixels used by the crop readers, also in early previews.
+  if(reading?.cropBounds)field.bbox=reading.cropBounds;
   const model=reading?.ovis;
   const readerNames=twoReaders?'RapidOCR and Tesseract':`RapidOCR, Tesseract and ${modelReaderName}`;
   const sources=[
