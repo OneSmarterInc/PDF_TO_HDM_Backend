@@ -7,6 +7,7 @@ export function fieldSequenceEnabled(env={}) {
 export function orderFieldTargets(fields,page) {
   const priority=target=>{
     const field=page.fields[target.index];
+    if(field.label==='Claim reference number')return -1;
     if(field.group!=='Patient')return 3;
     return ({'Patient name':0,'Date of birth':1,'Address':2})[field.label]??3;
   };

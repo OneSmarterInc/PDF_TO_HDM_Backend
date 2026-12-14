@@ -172,11 +172,25 @@ def documents(request,actor,suffix=''):
             except OSError:
                 pass
         return JsonResponse({'id':job_id},status=202)
-    match=re.fullmatch(r'([a-f0-9-]{36})(?:/(original\.pdf|page-\d+\.png|export\.xlsx|exports/(?:txt|json)|retry))?',suffix)
+    match=re.fullmatch(r'([a-f0-9-]{36})(?:/(original\.pdf|page-\d+\.png|export\.xlsx|exports/(?:txt|json)|retry|icn-check))?',suffix)
     if not match: raise ApiError(404,'Document not found.')
     try: job_id=uuid.UUID(match[1])
     except ValueError: raise ApiError(404,'Document not found.')
     asset=match[2]
+    if request.method=='POST' and asset=='icn-check':
+        if not one('SELECT 1 FROM documents WHERE id=%s AND owner_id=%s',[job_id,actor['id']]):
+            raise ApiError(404,'Document not found.')
+        codes=read_json(request,65536).get('icns')
+        if not isinstance(codes,list) or not 1<=len(codes)<=1000 or not all(
+                isinstance(code,str) and re.fullmatch(r'[A-Z0-9-]{5,30}',code) and re.search('[0-9]',code)
+                for code in codes):
+            raise ApiError(400,'Invalid ICN list.')
+        matches=query('''SELECT i.icn,i.document_id,d.name,i.page_number,bool_or(i.confirmed) AS confirmed
+                         FROM document_icns i JOIN documents d ON d.id=i.document_id AND d.owner_id=i.owner_id
+                         WHERE i.owner_id=%s AND i.document_id<>%s AND i.icn=ANY(%s)
+                         GROUP BY i.icn,i.document_id,d.name,i.page_number
+                         ORDER BY i.icn,i.document_id,i.page_number''',[actor['id'],job_id,codes])
+        return JsonResponse({'matches':matches})
     if request.method=='DELETE' and not asset:
         with transaction.atomic():
             if request.GET.get('pending') == '1':

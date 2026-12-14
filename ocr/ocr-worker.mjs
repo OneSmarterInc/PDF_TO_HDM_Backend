@@ -45,7 +45,7 @@ import {abortable} from './cancellation.mjs';
 
 import {serialConsumer,streamFieldPages,streamReadyFieldPages} from './pipeline.mjs';
 
-import {observe} from './observations.mjs';
+import {observe,glossaryBoxes} from './observations.mjs';
 import {verifyDocument} from './auto-verify.mjs';
 import {createInferenceLimiter,ovisDeployment,ovisReady} from './ovis-ocr.mjs';
 import {nextDocument} from './scheduling.mjs';
@@ -624,6 +624,7 @@ async function processDocument(slot, job, profile) {
         const beforeReconciliation = profile?.pageReconciliationMs ?? 0;
         Object.assign(organized,extractAccurate(neural,data,organized,selectReading));
         organized.observations=observe(neural,organized);
+        if(organized.explanations)organized.glossaryBoxes=glossaryBoxes(neural,organized);
         if(page.knownBlank)organized.knownBlank=true;
         if(embeddedCoverage.has(page.number))organized.layoutSource='pdf-text';
         if (profile) {

@@ -1,8 +1,10 @@
 const passed=f=>f?.verification?.status==='passed' && f.value && !f.verificationPending;
 const find=(p,label,group)=>p.fields?.find(f=>f.label===label&&(!group||group===f.group));
 const read=f=>f?.value||(!f?.reviewed&&!f?.blankConfirmed&&f?.rawValue)||'';
-const add=(p,label,value,source='Calculated from verified amounts')=>{
- if(value)p.details.push({label,value,source});
+const target=(page,field)=>field?.bbox?{page:page.number,label:field.label,bbox:field.bbox}:null;
+const amountTargets=(page,labels)=>labels.map(label=>target(page,find(page,label,page.type==='Payment explanation'?'Claim payment totals':undefined))).filter(Boolean);
+const add=(p,label,value,source='Calculated from verified amounts',targets=[],group)=>{
+ if(value)p.details.push({label,value,source,targets:targets.filter(Boolean),group});
 };
 const money=c=>(c/100).toFixed(2)+' USD';
 function cents(p,label,group){
@@ -31,7 +33,7 @@ function splitFields(p){
  for(const f of p.fields||[]){
   const v=read(f).trim();
   if(!v)continue;
-  const put=(k,s)=>add(p,k,s,(passed(f)?'From verified field':'OCR · verify')+' · '+f.label);
+  const put=(k,s)=>add(p,k,s,(passed(f)?'From verified field':'OCR · verify')+' · '+f.label,[target(p,f)],f.group);
   const parts=(re,...keys)=>{
    const match=re.exec(v);
    if(match)keys.forEach((k,i)=>put(k,match[i+1]));
@@ -52,7 +54,7 @@ function splitFields(p){
    const [start,end]=serviceRange(v);
    put(f.group+' · From (year from end date)',start);put(f.group+' · Through',end);
   }
-  const explain=code=>add(p,f.group+' · '+code,glossary.get(code),'Printed glossary excerpt · verify');
+  const explain=code=>add(p,f.group+' · '+code,glossary.get(code),'Printed glossary excerpt · verify',[target(p,{label:code,bbox:p.glossaryBoxes?.[code]})],f.group);
   if(f.label==='Adjustment code'){
    const m=/^(CO|PR|OA|PI)-?(\d{1,3})\.?$/.exec(v);
    if(!m){put(f.group+' · Unresolved code',v);continue;}
@@ -69,26 +71,31 @@ const payment=(p,label)=>cents(p,label,'Claim payment totals');
 function reconcile(p){
  if(p.type!=='Payment explanation'){
   const billed=total(p),paid=cents(p,'Prior payment')??cents(p,'Amount paid on claim');
-  if(billed!==null&&paid!==null)add(p,'Charges less prior payments (before adjustments)',money(billed-paid));
+  if(billed!==null&&paid!==null)add(p,'Charges less prior payments (before adjustments)',money(billed-paid),undefined,
+   amountTargets(p,['Total charges','Total charge','Prior payment','Amount paid on claim']),'Financial');
   return;
  }
  const [bill,allowed,paid,ded,coin,adj]=['Billed amount','Allowed amount','Provider paid','Deductible','Coinsurance','Adjustments total'].map(k=>payment(p,k));
  if(![bill,paid,ded,coin,adj].includes(null)){
   const gap=bill-paid-ded-coin-adj;
-  add(p,'Unexplained balance',gap===0?'Balanced (0.00 USD)':money(gap)+' · Check adjustments','Billed − paid − deductible − coinsurance − adjustments');
+  add(p,'Unexplained balance',gap===0?'Balanced (0.00 USD)':money(gap)+' · Check adjustments','Billed − paid − deductible − coinsurance − adjustments',
+   amountTargets(p,['Billed amount','Provider paid','Deductible','Coinsurance','Adjustments total']),'Claim payment totals');
  }
  if(![allowed,ded,coin,paid].includes(null)&&allowed>ded+coin+paid){
-  add(p,'Possible payment gap',money(allowed-ded-coin-paid)+' · Check reductions before inferring underpayment','Allowed − deductible − coinsurance − paid');
+  add(p,'Possible payment gap',money(allowed-ded-coin-paid)+' · Check reductions before inferring underpayment','Allowed − deductible − coinsurance − paid',
+   amountTargets(p,['Allowed amount','Deductible','Coinsurance','Provider paid']),'Claim payment totals');
  }
 }
 function match(c,p){
+ if(p.fields.filter(f=>f.label==='Claim reference number').length>1)return;
  const account=find(c,c.type==='Hospital claim'?'Patient control number':'Patient account');
  const pairs=[[account,find(p,'Payment account number')],[find(c,'Document control number'),find(p,'Claim reference number')]];
+ const evidence=[];
  let candidate=false,strong=false;
  for(const [a,b] of pairs){
   const x=read(a).replace(/^DCN\s+/i,'').trim(),y=read(b).replace(/^(ACNT|ICN)\s+/i,'').trim();
   if(!/^[A-Z0-9-]{5,40}$/i.test(x)||!y)continue;
-  if(x===y){candidate=true;if(passed(a)&&passed(b))strong=true;}
+  if(x===y){evidence.push(target(c,a),target(p,b));candidate=true;if(passed(a)&&passed(b))strong=true;}
   else if(passed(a)&&passed(b))return;
  }
  if(!candidate)return;
@@ -97,7 +104,7 @@ function match(c,p){
  const sameDate=start&&c.fields.some(f=>f.label==='Service date from'&&passed(f)&&f.value.replace(/\/20(\d\d)$/,'/$1')===start);
  const charge=total(c),billed=payment(p,'Billed amount');
  const comparable=charge!==null&&billed!==null;
- return {c,p,confirmed:strong&&(sameDate||(comparable&&charge===billed)),difference:comparable?charge-billed:null};
+ return {c,p,evidence,confirmed:strong&&(sameDate||(comparable&&charge===billed)),difference:comparable?charge-billed:null};
 }
 export function deriveDetails(pages){
  const claims=[],payments=[];
@@ -111,12 +118,13 @@ export function deriveDetails(pages){
  }
  const links=claims.flatMap(c=>payments.map(p=>match(c,p))).filter(Boolean);
  for(const link of links){
-  const {c,p,confirmed,difference}=link;
+  const {c,p,confirmed,difference,evidence}=link;
   const unique=!links.some(other=>other!==link&&(other.c===c||other.p===p));
   const trusted=confirmed&&unique;
   const why=trusted?'Verified identifier and supporting date or amount':'Possible match · verify identifiers';
-  add(c,'Payment explanation','Page '+p.number,why);
-  add(p,'Claim','Page '+c.number,why);
-  if(trusted&&difference!==null)add(p,'Claim charge less billed amount',money(difference)+(difference?' · Check difference':''));
+  add(c,'Payment explanation','Page '+p.number,why,evidence,'Related pages');
+  add(p,'Claim','Page '+c.number,why,evidence,'Related pages');
+  if(trusted&&difference!==null)add(p,'Claim charge less billed amount',money(difference)+(difference?' · Check difference':''),undefined,
+   [...amountTargets(c,['Total charges','Total charge']),...amountTargets(p,['Billed amount'])],'Claim payment totals');
  }
 }

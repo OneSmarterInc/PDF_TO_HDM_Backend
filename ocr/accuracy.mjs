@@ -26,7 +26,7 @@ export function normalizeReading(label,raw){
   if(label==='Service description')s=s.replace(/-{2,}/g,'-');
   if(label==='Service dates as printed')s=s.replace(/[.,;:]+$/,'');
   if(/name/i.test(label))s=s.replace(/\s+,/g,',').replace(/^[‘’丨\s]+|[‘’丨\s]+$/g,'');
-  const prefixes={'Payment patient name':/^NAME\s*:?\s*/i,'Beneficiary ID':/^HIC\s*:?\s*/i,'Payment account number':/^ACNT\s*:?\s*/i,'Claim reference number':/^ICN\s*:?\s*/i,'Remark codes':/^MOA\s*:?\s*/i,'Payment provider NPI':/^NPI\s*#?\s*:?\s*/i};
+  const prefixes={'Payment patient name':/^NAME\s*:?\s*/i,'Beneficiary ID':/^HIC\s*:?\s*/i,'Payment account number':/^ACNT\s*:?\s*/i,'Claim reference number':/^ICN[\s:#]*/i,'Remark codes':/^MOA\s*:?\s*/i,'Payment provider NPI':/^NPI\s*#?\s*:?\s*/i};
   if(prefixes[label])s=s.replace(prefixes[label],'');
   if(label==='Provider number')s=s.replace(/^#\s*:?\s*/,'').replace(/:$/,'');
   if(/RESERVED|PATIENT.?S NAME|INSURED.?S NAME|SIGNATURE|APPROVED|SAMPLE|RECEIVED|PLACE OF SERVICE/i.test(s))return '';
@@ -270,6 +270,34 @@ export function templateTransform(tokens,page){
 }
 
 export function extractAccurate(neural,tesseract,page,selectReading=chooseReading){
+  const result=extractLayout(neural,tesseract,page,selectReading);
+  // Explicit ICNs only. Never infer them from document control or account numbers.
+  const glossary=page.type==='Payment explanation'&&neural.find(t=>/^GLOSSARY/i.test(t.text));
+  const anchors=neural.filter(t=>/^\s*ICN(?=[\s:#\d]|$)/i.test(t.text)&&(!glossary||t.bbox.y0<glossary.bbox.y0));
+  if(!anchors.length)return result;
+  const secondary=getLines(tesseract.blocks).flatMap(l=>l.words||[]).filter(t=>!isSideText(t,page));
+  const seen=new Set();
+  for(const anchor of anchors){
+    const b=anchor.bbox;
+    const target=/^\s*ICN[\s:#]*$/i.test(anchor.text)
+      ?neural.filter(t=>t!==anchor&&t.bbox.x0>=b.x1-2&&t.bbox.x0-b.x1<page.width*.045&&
+        Math.abs(t.bbox.y0+t.bbox.y1-b.y0-b.y1)<page.height*.008)
+        .sort((x,y)=>x.bbox.x0-y.bbox.x0)[0]
+      :anchor;
+    if(!target||seen.has(target)||(target!==anchor&&!normalizeReading('Claim reference number',target.text)))continue;
+    seen.add(target);
+    const r=target.bbox,label='Claim reference number';
+    const bbox={x0:Math.max(0,r.x0-3),y0:Math.max(0,r.y0-3),x1:Math.min(page.width,r.x1+3),y1:Math.min(page.height,r.y1+3)};
+    const box=[bbox.x0/page.width,bbox.y0/page.height,bbox.x1/page.width,bbox.y1/page.height];
+    const a=readRegion(neural,box,page.width,page.height),other=readRegion(secondary,box,page.width,page.height);
+    result.fields.push({group:seen.size===1?'Payment details':'Payment details '+seen.size,label,
+      ...selectReading(label,a,other),[pageEngineReadings]:[a,other],confidence:Math.round(Math.max(a.confidence,other.confidence)),
+      rawValue:a.text,originalValue:a.text,alternatives:[a.text,other.text],bbox});
+  }
+  return result;
+}
+
+function extractLayout(neural,tesseract,page,selectReading){
   neural=neural.filter(t=>!isSideText(t,page));
   const secondary=getLines(tesseract.blocks).flatMap(l=>l.words||[]).filter(t=>!isSideText(t,page));
   if(page.type==='Professional claim'&&formVersion(page)==='08/05')return extractLegacy(neural,secondary,page,{readRegion,chooseReading:selectReading,normalizeReading});
@@ -364,7 +392,7 @@ export function extractAccurate(neural,tesseract,page,selectReading=chooseReadin
     const take=(label,t,group='Payment details')=>t&&extract(group,label,boxOf(t));
     const glossary=neural.find(t=>/^GLOSSARY/i.test(t.text));
     const body=neural.filter(t=>!glossary||t.bbox.y0<glossary.bbox.y0);
-    for(const [label,pattern] of [['Payment patient name',/^NAME/i],['Beneficiary ID',/^HIC\s/i],['Payment account number',/^ACNT\s/i],['Claim reference number',/^ICN/i],['Remark codes',/^MOA\s/i],['Payment provider NPI',/^NPI\s*#/i]])take(label,body.find(t=>pattern.test(t.text)));
+    for(const [label,pattern] of [['Payment patient name',/^NAME/i],['Beneficiary ID',/^HIC\s/i],['Payment account number',/^ACNT\s/i],['Remark codes',/^MOA\s/i],['Payment provider NPI',/^NPI\s*#/i]])take(label,body.find(t=>pattern.test(t.text)));
     const nextOnRow=(anchor,predicate=()=>true)=>anchor&&body.filter(t=>t.bbox.x0>anchor.bbox.x1-2&&Math.abs((t.bbox.y0+t.bbox.y1-anchor.bbox.y0-anchor.bbox.y1)/2)<page.height*.004&&predicate(t)).sort((a,b)=>a.bbox.x0-b.bbox.x0)[0];
     const provider=body.find(t=>/^PR[OQ][VY]IDER/i.test(t.text));
     if(provider){

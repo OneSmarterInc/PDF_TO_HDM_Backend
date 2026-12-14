@@ -101,3 +101,25 @@ test('totals from other groups and unverified source readings cannot fill a miss
  deriveDetails([p]);
  assert.equal(detail(p,'Unexplained balance'),undefined);
 });
+
+test('source locations and amounts survive storage without changing OCR field indexes',()=>{
+ const p=payment();
+ p.fields.forEach((f,i)=>{f.bbox={x0:i*10,x1:i*10+8,y0:1,y1:10};});
+ const before=structuredClone(p.fields);
+ deriveDetails([p]);
+ const stored=JSON.parse(JSON.stringify(p));
+ assert.deepEqual(stored.fields,before);
+ assert.deepEqual(detail(stored,'ICN').targets,[{page:2,label:'Claim reference number',bbox:before[1].bbox}]);
+ assert.deepEqual(detail(stored,'Unexplained balance').targets.map(t=>t.label),
+  ['Billed amount','Provider paid','Deductible','Coinsurance','Adjustments total']);
+ assert.ok(detail(stored,'Unexplained balance').targets.every(t=>t.page===2&&t.bbox));
+});
+
+test('claim cross references can navigate to both original pages',()=>{
+ const c=claim(),p=payment();
+ c.fields[0].bbox={x0:1,x1:100,y0:20,y1:44};
+ p.fields[0].bbox={x0:4,x1:111,y0:30,y1:50};
+ deriveDetails([c,p]);
+ assert.deepEqual(detail(c,'Payment explanation').targets.map(t=>t.page),[1,2]);
+ assert.deepEqual(detail(p,'Claim').targets.map(t=>t.page),[1,2]);
+});
