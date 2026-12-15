@@ -7,6 +7,25 @@ from unittest.mock import patch
 from django.test import SimpleTestCase, RequestFactory, override_settings
 from . import security, documents, accounts, urls
 
+class DocumentFilterContracts(SimpleTestCase):
+    def test_invalid_duplicate_filter_is_rejected(self):
+        request = RequestFactory().get('/api/documents', {'duplicate': 'unknown'})
+        with self.assertRaises(security.ApiError):
+            documents.list_documents(request, uuid.uuid4())
+
+    def test_duplicate_filter_applies_to_page_and_total(self):
+        owner = uuid.uuid4()
+        for choice in ('any', 'confirmed', 'possible'):
+            request = RequestFactory().get('/api/documents', {
+                'duplicate': choice, 'q': 'claim', 'source': 'batch', 'page': 2, 'size': 10})
+            with patch.object(documents, 'query', return_value=[]) as rows, patch.object(
+                    documents, 'one', return_value={'count': 0}) as count:
+                documents.list_documents(request, owner)
+                self.assertEqual(rows.call_args.args[1], [*count.call_args.args[1], 10, 10])
+                self.assertIn(choice, count.call_args.args[1])
+                self.assertIn(count.call_args.args[0].split('WHERE ', 1)[1], rows.call_args.args[0])
+
+
 class ReadinessContracts(SimpleTestCase):
     def test_field_readiness_only_checks_visible_processing_documents(self):
         owner = uuid.uuid4()

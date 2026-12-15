@@ -64,8 +64,10 @@ def list_documents(request, owner_id):
     name = request.GET.get('q', '').strip()
     status = request.GET.get('status', '')
     source = request.GET.get('source', '')
+    duplicate = request.GET.get('duplicate', '')
     order = DOCUMENT_SORTS.get(request.GET.get('sort', 'newest'))
     if (len(name) > 200 or status not in ('', 'queued', 'processing', 'complete', 'error')
+            or duplicate not in ('', 'any', 'confirmed', 'possible')
             or source not in ('', 'single', 'batch') or order is None):
         raise ApiError(400, 'Invalid document filters or sort order.')
 
@@ -81,6 +83,20 @@ def list_documents(request, owner_id):
         filters.append('batch_id IS NULL')
     elif source == 'batch':
         filters.append('batch_id IS NOT NULL')
+
+    if duplicate:
+        # Match the badge before pagination. Other filters must not hide the
+        # second occurrence, even when both occurrences are in the same PDF.
+        filters.append('''id IN (
+            SELECT i.document_id FROM document_icns i
+            JOIN (
+                SELECT icn, count(*) FILTER (WHERE confirmed)>=2 AS confirmed
+                FROM document_icns WHERE owner_id=%s GROUP BY icn HAVING count(*)>=2
+            ) r ON r.icn=i.icn
+            WHERE i.owner_id=%s GROUP BY i.document_id
+            HAVING %s='any' OR bool_or(i.confirmed AND r.confirmed)=%s
+        )''')
+        params.extend([owner_id, owner_id, duplicate, duplicate == 'confirmed'])
 
     where = ' AND '.join(filters)
     # Page the document list first. Match its ICNs against the owner's entire
