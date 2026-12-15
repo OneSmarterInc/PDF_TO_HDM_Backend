@@ -1316,6 +1316,21 @@ const server=http.createServer(async(req,res)=>{
    return json(res,405,{error:'Method not allowed.'});
   }catch(error){return json(res,error.status||500,{error:error.status?error.message:'AI check could not be started.'});}
  }
+ if (url.pathname === '/jobs/ready-fields' && req.method === 'POST') {
+  const {ownerId,ids}=await body(req);
+  const pending=new Set(ids);
+  const readyIds=[];
+  for(const slot of slots){
+   const job=slot.document;
+   if(!slot.running||!job||job.ownerId!==ownerId||!pending.delete(job.id))continue;
+   if(job.pages?.some(page=>page.fields?.some(field=>field.fieldReady===true)))readyIds.push(job.id);
+  }
+  if(replica&&pending.size){
+   const remote=await pool.query("SELECT id FROM documents WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND status='processing' AND (result->>'fieldsReady')::int>0",[ownerId,[...pending]]);
+   readyIds.push(...remote.rows.map(row=>row.id));
+  }
+  return json(res,200,{readyIds});
+ }
  if (url.pathname === '/jobs' && req.method === 'POST') {
   await body(req);
   void discover();

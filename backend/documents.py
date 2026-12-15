@@ -43,6 +43,22 @@ DOCUMENT_SORTS = {
     'name-desc': 'lower(name) DESC, id DESC',
 }
 
+def add_field_readiness(rows, owner_id):
+    # One lightweight lookup for the visible processing jobs, without pulling page data.
+    pending = [row for row in rows if row['status'] == 'processing']
+    if not pending:
+        return
+    try:
+        result = worker.call('/jobs/ready-fields', 'POST', {
+            'ownerId': str(owner_id), 'ids': [str(row['id']) for row in pending],
+        }, timeout=0.5)
+    except ApiError:
+        return  # Keep the list usable during worker restarts.
+    ready = set(result.get('readyIds', []))
+    for row in pending:
+        row['hasReadyFields'] = str(row['id']) in ready
+
+
 def list_documents(request, owner_id):
     page, size, offset = pagination(request)
     name = request.GET.get('q', '').strip()
@@ -96,6 +112,7 @@ def list_documents(request, owner_id):
                      SELECT id, name, status, created_at, batch_id, duplicate_icn, icns
                      FROM visible LEFT JOIN badges ON document_id=id ORDER BY {order}''',
                  [*params, size, offset])
+    add_field_readiness(rows, owner_id)
     for row in rows:
         row['icns'] = decoded(row['icns']) or []
     total = one(f'SELECT count(*) FROM documents WHERE {where}', params)['count']
@@ -145,6 +162,7 @@ def documents(request,actor,suffix=''):
                              CASE WHEN status='error' THEN result->>'message' END AS message
                              FROM documents WHERE owner_id=%s AND batch_id=%s
                              ORDER BY created_at,id LIMIT 100""", [actor['id'], batch_id])
+            add_field_readiness(rows, actor['id'])
             return JsonResponse({'rows': rows})
         return list_documents(request, actor['id'])
     if not suffix and request.method=='POST':

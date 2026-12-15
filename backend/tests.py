@@ -8,6 +8,25 @@ from django.test import SimpleTestCase, RequestFactory, override_settings
 from . import security, documents, accounts, urls
 
 class ReadinessContracts(SimpleTestCase):
+    def test_field_readiness_only_checks_visible_processing_documents(self):
+        owner = uuid.uuid4()
+        rows = [{'id': uuid.uuid4(), 'status': status}
+                for status in ('processing', 'processing', 'queued', 'complete')]
+        ids = [str(row['id']) for row in rows]
+        with patch.object(documents.worker, 'call', return_value={'readyIds': [ids[0]]}) as call:
+            documents.add_field_readiness(rows, owner)
+            call.assert_called_once_with('/jobs/ready-fields', 'POST',
+                                         {'ownerId': str(owner), 'ids': ids[:2]}, timeout=0.5)
+            self.assertEqual([row.get('hasReadyFields') for row in rows], [True, False, None, None])
+            documents.add_field_readiness(rows[2:], owner)
+            self.assertEqual(call.call_count, 1)
+
+    def test_document_list_survives_worker_restart(self):
+        rows = [{'id': uuid.uuid4(), 'status': 'processing'}]
+        with patch.object(documents.worker, 'call', side_effect=security.ApiError(503, 'Restarting')):
+            documents.add_field_readiness(rows, uuid.uuid4())
+        self.assertNotIn('hasReadyFields', rows[0])
+
     def test_health_accepts_load_balancer_target_host_but_requires_worker(self):
         with patch.object(urls, 'one', return_value={'db': 1}), \
              patch.object(urls.worker, 'call', side_effect=[{'status': 'ok'}, {'status': 'stopping'}]):
